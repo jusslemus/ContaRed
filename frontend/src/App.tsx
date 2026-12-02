@@ -8,6 +8,7 @@ import ContentHeader from "./components/ContentHeader";
 import BankingModule from "./components/BankingModule";
 import DirectReconciliationModule from "./components/DirectReconciliationModule";
 import UserAdministrationModule from "./components/UserAdministrationModule";
+import SessionLoading from "./components/SessionLoading";
 
 type AuthorizedAccess = {
   empresa_id: string;
@@ -573,10 +574,10 @@ export default function App() {
       </form>
     </section> : backend.kind !== "ready" || backendUserId !== session.user.id ? <section className="session-error-layout">
       <header className="topbar login-topbar"><div className="brand"><img src={logoUrl} alt="ContaRed" /><span><strong>ContaRed</strong></span></div><button className="quiet-button" onClick={handleSignOut}>Volver a iniciar sesión</button></header>
-      <div className={`notice ${backend.kind === "checking" ? "warning" : "error"}`} role="alert">
-        {backend.kind === "checking" ? "Validando la sesión autorizada…" : backend.kind === "ready" ? "" : backend.message}
+      {backend.kind === "checking" || backend.kind === "ready" ? <SessionLoading /> : <div className="notice error" role="alert">
+        {backend.message}
         {backend.kind === "error" && <button className="retry-button" type="button" onClick={() => setSessionRefresh((value) => value + 1)}>Reintentar</button>}
-      </div>
+      </div>}
     </section> : (() => {
       const isUserAdministration = activeNav === "Administración de usuarios";
       const visibleAccesses = isUserAdministration

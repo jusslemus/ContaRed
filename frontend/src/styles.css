@@ -222,3 +222,21 @@ input:hover, select:hover, textarea:hover { border-color: #d1d5db; }
 @keyframes bank-loading-shimmer { to { background-position: -200% 0; } }
 .account-options-notice { grid-column: 1 / -1; margin: 0; }
 @media (prefers-reduced-motion: reduce) { .bank-loading-spinner, .bank-loading-preview > div { animation: none; } }
+
+.session-loading-card { width: min(420px, calc(100% - 48px)); margin: 64px auto 32px; padding: 38px 32px 28px; border: 1px solid #e7eaef; border-radius: 20px; background: #fff; text-align: center; box-shadow: 0 12px 38px rgb(23 33 43 / 5%); animation: session-loading-enter .22s ease-out; }
+.session-loading-mark { position: relative; display: grid; place-items: center; width: 96px; height: 96px; margin: 0 auto 24px; }
+.session-loading-mark img { position: relative; width: 54px; height: 54px; object-fit: cover; border-radius: 50%; box-shadow: 0 4px 12px rgb(23 33 43 / 12%); }
+.session-loading-halo { position: absolute; inset: 10px; border-radius: 50%; background: #fff1f2; animation: session-loading-pulse 2.4s ease-in-out infinite; }
+.session-loading-orbit { position: absolute; inset: 0; border: 2px solid #f4e4e6; border-top-color: #bd1c25; border-right-color: #e9a6ac; border-radius: 50%; animation: session-loading-turn 1.4s linear infinite; }
+.session-loading-card .session-loading-eyebrow { margin: 0 0 9px; color: #ad1b24; font-size: 10px; font-weight: 750; letter-spacing: .18em; }
+.session-loading-card h2 { margin: 0; color: #17212b; font-size: 23px; font-weight: 700; letter-spacing: -.025em; }
+.session-loading-description { margin: 10px 0 27px; color: #6b7280; font-size: 14px; line-height: 1.6; }
+.session-loading-track { width: 176px; height: 4px; margin: 0 auto; overflow: hidden; border-radius: 999px; background: #f5e8e9; }
+.session-loading-track span { display: block; width: 48%; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #f0bbc0, #b91c25); animation: session-loading-sweep 1.7s ease-in-out infinite; }
+.session-loading-caption { margin: 14px 0 0; color: #87909b; font-size: 12px; }
+@keyframes session-loading-turn { to { transform: rotate(360deg); } }
+@keyframes session-loading-pulse { 0%, 100% { transform: scale(.94); opacity: .65; } 50% { transform: scale(1.08); opacity: 1; } }
+@keyframes session-loading-sweep { from { transform: translateX(-110%); } to { transform: translateX(320%); } }
+@keyframes session-loading-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@media (max-width: 520px) { .session-loading-card { margin-top: 42px; padding: 32px 22px 26px; } .session-loading-card h2 { font-size: 21px; } }
+@media (prefers-reduced-motion: reduce) { .session-loading-card, .session-loading-halo, .session-loading-orbit, .session-loading-track span { animation: none; } .session-loading-track span { margin: 0 auto; } }
