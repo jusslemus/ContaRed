@@ -1887,7 +1887,7 @@ class ExistingRoleMatrixTests(SimpleTestCase):
                 with patch(
                     "contared_api.direct_reconciliation._job_path",
                     return_value=Path("missing-direct-job"),
-                ):
+                ), patch("contared_api.direct_reconciliation._database_saved_jobs", return_value=[]):
                     response = DirectReconciliationDetailView.as_view()(
                         request,
                         job_id=job_id,
@@ -1912,3 +1912,49 @@ class ExistingRoleMatrixTests(SimpleTestCase):
         require_comparison_role({"role": "revisor"}, ("administrador", "auxiliar", "revisor"))
         with self.assertRaises(PermissionDenied):
             require_comparison_role({"role": "consulta"}, ("administrador", "auxiliar", "revisor"))
+
+
+class UserListLoadingOptimizationTests(SimpleTestCase):
+    def user(self, *, email="", identity=None, state="pendiente"):
+        return {"correo": email, "auth_user_id": identity, "estado_invitacion": state}
+
+    def test_pending_profiles_share_one_provider_scan_and_ignore_unrelated_identities(self):
+        from contared_api.user_administration import _list_identity_details
+        users = [self.user(email="one@example.test"), self.user(email="two@example.test")]
+        rows = [{"id": "first", "email": "ONE@example.test"}, {"id": "second", "email": "two@example.test"}, {"id": "foreign", "email": "outside@example.test"}]
+        with patch("contared_api.user_administration._admin_request", return_value={"users": rows}) as provider:
+            identities, pending = _list_identity_details(users)
+        provider.assert_called_once()
+        self.assertEqual(identities, {})
+        self.assertEqual(set(pending), {"one@example.test", "two@example.test"})
+
+    def test_linked_identity_is_only_loaded_once_for_missing_email(self):
+        from contared_api.user_administration import _list_identity_details
+        users = [self.user(identity="linked"), self.user(identity="linked"), self.user(identity="already-known", email="known@example.test")]
+        with patch("contared_api.user_administration._get_auth_user", return_value={"email": "linked@example.test"}) as get_identity:
+            identities, pending = _list_identity_details(users)
+        get_identity.assert_called_once_with("linked")
+        self.assertEqual(set(identities), {"linked"})
+        self.assertEqual(pending, {})
+
+    def test_no_provider_lookup_when_local_profiles_are_complete(self):
+        from contared_api.user_administration import _list_identity_details
+        with patch("contared_api.user_administration._admin_request") as provider, patch("contared_api.user_administration._get_auth_user") as get_identity:
+            self.assertEqual(_list_identity_details([self.user(email="known@example.test", identity="linked")]), ({}, {}))
+        provider.assert_not_called()
+        get_identity.assert_not_called()
+
+    def test_pending_lookup_paginates_once_for_the_whole_list(self):
+        from contared_api.user_administration import _list_identity_details
+        first = [{"email": f"other-{i}@example.test"} for i in range(100)]
+        first[0] = {"email": "one@example.test"}
+        with patch("contared_api.user_administration._admin_request", side_effect=[{"users": first}, {"users": [{"email": "two@example.test"}]}]) as provider:
+            _, pending = _list_identity_details([self.user(email="one@example.test"), self.user(email="two@example.test")])
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(set(pending), {"one@example.test", "two@example.test"})
+
+    def test_provider_failure_is_reported_instead_of_returning_incomplete_identities(self):
+        from contared_api.user_administration import _list_identity_details, SupabaseAdminRequestError, SupabaseAdminUnavailable
+        with patch("contared_api.user_administration._admin_request", side_effect=SupabaseAdminRequestError(operation="identity lookup")):
+            with self.assertRaises(SupabaseAdminUnavailable):
+                _list_identity_details([self.user(email="pending@example.test")])

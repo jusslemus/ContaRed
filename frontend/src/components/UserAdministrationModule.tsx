@@ -99,6 +99,7 @@ export default function UserAdministrationModule({ session, adminScopes, initial
   const [credentialPassword, setCredentialPassword] = useState("");
   const [showCredentialPassword, setShowCredentialPassword] = useState(false);
   const generation = useRef(0);
+  const listRequest = useRef<AbortController | null>(null);
   const requestInFlight = useRef(false);
   const accessToken = useRef(session.access_token);
   accessToken.current = session.access_token;
@@ -133,23 +134,26 @@ export default function UserAdministrationModule({ session, adminScopes, initial
 
   async function loadUsers() {
     const current = ++generation.current;
+    listRequest.current?.abort();
+    const controller = new AbortController();
+    listRequest.current = controller;
     setLoading(true);
     setLoadError("");
     const query = new URLSearchParams({ empresa_id: companyId, pais_codigo: countryCode });
     try {
-      const payload = await apiRequest(`/api/v1/administracion/usuarios/?${query}`);
-      if (current !== generation.current) return;
+      const payload = await apiRequest(`/api/v1/administracion/usuarios/?${query}`, { signal: controller.signal });
+      if (current !== generation.current || controller.signal.aborted) return;
       const rows = typeof payload === "object" && payload !== null
         ? (payload as { usuarios?: unknown }).usuarios
         : null;
       if (!Array.isArray(rows)) throw new Error("El backend devolvió una lista de usuarios inválida.");
       setUsers(rows as ManagedUser[]);
     } catch (error: unknown) {
-      if (current === generation.current) {
+      if (current === generation.current && !controller.signal.aborted) {
         setLoadError(error instanceof Error ? error.message : "No se pudo consultar la lista de usuarios.");
       }
     } finally {
-      if (current === generation.current) setLoading(false);
+      if (current === generation.current && !controller.signal.aborted) setLoading(false);
     }
   }
 
@@ -164,6 +168,7 @@ export default function UserAdministrationModule({ session, adminScopes, initial
       return;
     }
     void loadUsers();
+    return () => { generation.current += 1; listRequest.current?.abort(); };
   }, [companyId, countryCode, session.access_token, adminScopeKey]);
 
   useEffect(() => setCountryFilter("all"), [companyId]);
@@ -534,11 +539,17 @@ export default function UserAdministrationModule({ session, adminScopes, initial
         <label>Estado<select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}><option value="all">Todos</option><option value="activo">Activo</option><option value="inactivo">Inactivo</option><option value="pendiente">Configuración pendiente</option></select></label>
       </div>
 
-      <div className="user-admin-table-wrap">
+      <div className="user-admin-list-toolbar">
+        <span className={`user-admin-load-state ${loadError ? "failed" : loading ? "loading" : "ready"}`} role="status" aria-live="polite">
+          {loadError ? "No se pudo cargar la lista" : loading ? <><span className="user-admin-spinner" aria-hidden="true" />Cargando usuarios...</> : `Usuarios actualizados (${users.length})`}
+        </span>
+        <button type="button" className="secondary-button" disabled={loading || saving} onClick={() => void loadUsers()}>Actualizar lista</button>
+      </div>
+      <div className="user-admin-table-wrap" aria-busy={loading}>
         <table className="user-admin-table">
           <thead><tr><th>Nombre</th><th>Correo</th><th>Accesos por país y rol</th><th>Estado</th><th>Acciones</th></tr></thead>
           <tbody>
-            {loading ? <tr><td colSpan={5}>Cargando usuarios…</td></tr> : filteredUsers.length === 0 ? <tr><td colSpan={5}>No hay usuarios para los filtros seleccionados.</td></tr> : filteredUsers.map((user) => (
+            {loading ? [0, 1, 2].map((row) => <tr className="user-admin-skeleton" key={row} aria-hidden="true">{[0, 1, 2, 3, 4].map((cell) => <td key={cell}><span /></td>)}</tr>) : loadError ? <tr><td colSpan={5}>La lista no pudo actualizarse. Presiona Reintentar para volver a consultar.</td></tr> : filteredUsers.length === 0 ? <tr><td colSpan={5}>No hay usuarios para los filtros seleccionados.</td></tr> : filteredUsers.map((user) => (
               <tr key={user.id}>
                 <td>{user.nombre}</td>
                 <td>

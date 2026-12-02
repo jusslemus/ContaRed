@@ -302,6 +302,18 @@ class CurrencyListView(APIView):
         return Response([{"codigo": row[0], "nombre": row[1]} for row in rows])
 
 
+def _visible_catalog_rows(cursor, scope, rows, existing_numbers, number_index, retired_table):
+    candidates = [row for row in rows if str(row[number_index]).strip() not in existing_numbers]
+    if not retired_table or not candidates:
+        return candidates
+    cursor.execute(
+        "SELECT catalogo_id::text FROM contared.catalogo_cuentas_retiradas WHERE empresa_id=%s AND pais_codigo=%s AND catalogo_id::text=ANY(%s)",
+        [scope["company_id"], scope["country_code"], [str(row[0]) for row in candidates]],
+    )
+    retired = {str(row[0]) for row in cursor.fetchall()}
+    return [row for row in candidates if str(row[0]) not in retired]
+
+
 class AccountListCreateView(APIView):
     def get(self, request):
         scope = scope_from_request(request)
@@ -357,17 +369,10 @@ class AccountListCreateView(APIView):
                             FROM contared.catalogo_cuentas_bancarias
                             WHERE pais_codigo='GT' ORDER BY numero
                         """)
-                        for row in cursor.fetchall():
+                        for row in _visible_catalog_rows(cursor, scope, cursor.fetchall(), existing_numbers, 1, retired_table):
                             catalog_id, numero, banco, alias, moneda = row[:5]
                             if numero in existing_numbers:
                                 continue
-                            if retired_table:
-                                cursor.execute(
-                                    "SELECT 1 FROM contared.catalogo_cuentas_retiradas WHERE catalogo_id=%s AND empresa_id=%s AND pais_codigo=%s LIMIT 1",
-                                    [catalog_id, scope["company_id"], scope["country_code"]],
-                                )
-                                if cursor.fetchone():
-                                    continue
                             canonical = CUENTAS_GT_CONFIRMADAS.get(str(numero).strip())
                             if canonical:
                                 banco, alias, moneda = canonical
@@ -388,17 +393,10 @@ class AccountListCreateView(APIView):
                             FROM contared.catalogo_cuentas_sv
                             WHERE pais_codigo='SV' ORDER BY banco_nombre, terminacion
                         """)
-                        for row in cursor.fetchall():
+                        for row in _visible_catalog_rows(cursor, scope, cursor.fetchall(), existing_numbers, 2, retired_table):
                             catalog_id, banco, terminacion, alias, moneda, confirmado = row[:6]
                             if terminacion in existing_numbers:
                                 continue
-                            if retired_table:
-                                cursor.execute(
-                                    "SELECT 1 FROM contared.catalogo_cuentas_retiradas WHERE catalogo_id=%s AND empresa_id=%s AND pais_codigo=%s LIMIT 1",
-                                    [catalog_id, scope["company_id"], scope["country_code"]],
-                                )
-                                if cursor.fetchone():
-                                    continue
                             canonical = CUENTAS_SV_CONFIRMADAS.get(str(terminacion).strip())
                             if canonical:
                                 banco, alias, moneda = canonical

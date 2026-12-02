@@ -209,3 +209,16 @@ input:hover, select:hover, textarea:hover { border-color: #d1d5db; }
   .document-actions { flex-wrap: wrap; justify-content: flex-end; }
   .account-form-grid { grid-template-columns: 1fr; }
 }
+
+.bank-list-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.bank-load-state { display: inline-flex; align-items: center; gap: 8px; border-radius: 999px; padding: 8px 12px; font-size: 13px; font-weight: 700; }
+.bank-load-state.loading { color: #81570c; background: #fff4db; }
+.bank-load-state.ready { color: #17643a; background: #e8f5ec; }
+.bank-load-state.failed { color: #a31920; background: #fff0f0; }
+.bank-loading-spinner { width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: bank-loading-spin .8s linear infinite; }
+@keyframes bank-loading-spin { to { transform: rotate(360deg); } }
+.bank-loading-preview { display: grid; gap: 14px; padding: 16px; border: 1px solid #e2e7ed; border-radius: 12px; background: white; }
+.bank-loading-preview > div { height: 58px; border-radius: 8px; background: linear-gradient(100deg, #f1f3f6 30%, #fafbfc 48%, #f1f3f6 66%); background-size: 200% 100%; animation: bank-loading-shimmer 1.6s ease-in-out infinite; }
+@keyframes bank-loading-shimmer { to { background-position: -200% 0; } }
+.account-options-notice { grid-column: 1 / -1; margin: 0; }
+@media (prefers-reduced-motion: reduce) { .bank-loading-spinner, .bank-loading-preview > div { animation: none; } }
