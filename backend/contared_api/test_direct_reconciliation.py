@@ -509,7 +509,7 @@ class DirectGuatemalaReconciliationTests(SimpleTestCase):
             path.unlink()
 
     def test_confirmed_catalog_currencies_do_not_infer_from_alias(self):
-        for account in ("0040040592", "0040040584", "090003566", "901020461", "3445256003"):
+        for account in ("0040040592", "0040040584", "09900003566", "901020461", "3445256003"):
             bank, alias, currency = CUENTAS_GT_CONFIRMADAS[account]
             self.assertEqual(currency, "GTQ")
             self.assertTrue(bank and alias)
@@ -867,6 +867,15 @@ class DirectAccountBindingTests(SimpleTestCase):
             "SV",
         )
         self.assertIn("documentos_cuentas_multiples", {item["codigo"] for item in diagnostics})
+
+
+class DirectGytAccountIdentityTests(SimpleTestCase):
+    def test_confirmed_full_number_can_save_and_old_number_stays_rejected(self):
+        account = {"id": "gyt", "banco_id": "gyt-bank", "banco": "Banco GYT Continental", "numero": "09900003566", "moneda_codigo": "GTQ"}
+        result = {"banco": {"reconocimiento": {"contexto": {"cuenta_bancaria": "09900003566", "pais_codigo": "GT", "moneda_codigo": "GTQ"}}}}
+        self.assertEqual(_validate_account_result(account, [account], result, "GT")[0], [])
+        old = dict(account, numero="090003566")
+        self.assertIn("cuenta_numero_incompatible", {x["codigo"] for x in _validate_account_result(old, [old], result, "GT")[0]})
 
 
 class DirectDifferenceExplanationTests(SimpleTestCase):
@@ -1287,6 +1296,60 @@ class DirectReconciliationHistoryTests(SimpleTestCase):
         self.assertEqual(response.data["trabajos"][0]["version_de"], "older")
         self.assertEqual(len(self.history().data["trabajos"]), 3)
 
+    def test_default_name_uses_selected_bank_and_document_month_for_legacy_jobs(self):
+        from contared_api.direct_reconciliation import _job_response
+        account = dict(self.account, banco="Banco de Desarrollo Rural", numero="3445256003")
+        result = {"contexto_resultado": {"banco": "Banco Industrial", "cuenta": "0040040592", "periodo": "2026-08"}, "banco": {"reconocimiento": {"contexto": {"periodo_declarado": "2026-10"}}}}
+        folder = self.write_job("banrural", titulo="Banco Industrial · 0040040592 · Agosto 2026", cuenta_seleccionada=account, resultado=result)
+        job = self.json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+        response = _job_response(folder, job)
+        self.assertEqual(response["titulo"], "Banco de Desarrollo Rural · 3445256003 · Octubre 2026")
+        self.assertEqual(response["periodo_sugerido"], "2026-10")
+        self.assertEqual(response["resultado"]["contexto_resultado"]["cuenta"], "3445256003")
+        job["nombre"] = "Revision de Oscar"
+        self.assertEqual(_job_response(folder, job)["titulo"], "Revision de Oscar")
+
+    def test_saving_without_custom_name_persists_selected_identity(self):
+        module = "contared_api.direct_reconciliation"
+        account = dict(self.account, banco="Banco de Desarrollo Rural", numero="3445256003")
+        result = {"resumen": {"diferencia_residual_pendiente": "0.00"}, "contexto_resultado": {"banco": "Banco Industrial", "cuenta": "0040040592", "periodo": "2026-08"}, "banco": {"reconocimiento": {"contexto": {"periodo_declarado": "2026-10"}}}}
+        folder = self.write_job("banrural-save", estado="preparado", resultado=result)
+        request = APIRequestFactory().post("/", {"accion": "finalizar", "cuenta_id": "account", "nombre": ""}, format="json")
+        force_authenticate(request, user=self.user)
+        with patch(f"{module}._writer_access", return_value=self.scope), patch(f"{module}._job_path", return_value=folder), patch(f"{module}._validate_job_account", return_value=(account, None)), patch(f"{module}.transaction.atomic"), patch(f"{module}.connection"):
+            response = DirectReconciliationDetailView.as_view()(request, job_id="banrural-save")
+        self.assertEqual(response.status_code, 200)
+        saved = self.json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["titulo"], "Banco de Desarrollo Rural · 3445256003 · Octubre 2026")
+        self.assertEqual(saved["resultado"]["contexto_resultado"]["cuenta"], "3445256003")
+        self.assertEqual(saved["periodo_sugerido"], "2026-10")
+
+    def test_compact_history_omits_result_and_does_not_recalculate(self):
+        result = {"contexto_resultado": {"periodo": "2026-10"}, "resumen": {"explicacion_diferencia": {"residual": {"partidas_aplicadas": [{"tipo": "cheque_historico_cobrado"}]}}}, "movimientos_banco": [{"descripcion": "large private source data"}]}
+        self.write_job("compact", resultado=result)
+        with patch("contared_api.direct_reconciliation._difference_explanation") as recalculate:
+            response = self.history(resumen="true")
+        self.assertEqual(response.status_code, 200)
+        job = response.data["trabajos"][0]
+        self.assertEqual(job["id"], "compact")
+        self.assertNotIn("resultado", job)
+        self.assertNotIn("diagnosticos", job)
+        recalculate.assert_not_called()
+
+    def test_compact_database_history_projects_only_identity(self):
+        from contared_api.direct_reconciliation import _database_saved_jobs
+        result = {"contexto_resultado": {"periodo": "2026-10"}}
+        row = ("remote", "company", "GT", "user", "bank", "account", "GTQ", "2026-10", "finalizado", "Ana", 1, [], result, "2026-10-31", "2026-11-01", self.json.dumps(self.account))
+        with patch("contared_api.direct_reconciliation.connection") as database:
+            cursor = database.cursor.return_value.__enter__.return_value
+            cursor.fetchall.return_value = [row]
+            jobs = _database_saved_jobs(self.scope, account_id="account", summary_only=True)
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("jsonb_build_object('contexto_resultado'", sql)
+        self.assertNotIn("t.progreso, t.resultado,", sql)
+        self.assertEqual(params, ["company", "GT", "account"])
+        self.assertEqual(jobs[0]["cuenta_seleccionada"], self.account)
+
     def test_saving_twice_keeps_two_reconciliations_for_same_account_and_month(self):
         module = "contared_api.direct_reconciliation"
         statements = []
@@ -1312,11 +1375,11 @@ class DirectReconciliationHistoryTests(SimpleTestCase):
         with patch("contared_api.direct_reconciliation._writer_access", return_value=self.scope), patch("contared_api.direct_reconciliation._job_path", return_value=folder):
             response = DirectReconciliationDetailView.as_view()(request, job_id="draft")
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(self.json.loads((folder / "metadata.json").read_text())["estado"], "preparado")
+        self.assertEqual(self.json.loads((folder / "metadata.json").read_text(encoding="utf-8"))["estado"], "preparado")
 
     def test_history_merges_database_results_without_duplicate_ids(self):
         folder = self.write_job("local")
-        local = self.json.loads((folder / "metadata.json").read_text())
+        local = self.json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
         remote = {**local, "id": "remote", "nombre": "Cierre de agosto", "titulo": "Cierre de agosto"}
         request = APIRequestFactory().get("/", {"historial": "true", "cuenta_id": "account"})
         force_authenticate(request, user=self.user)
@@ -1332,14 +1395,16 @@ class DirectReconciliationHistoryTests(SimpleTestCase):
         from contared_api.direct_reconciliation import _database_saved_jobs
         result = {"contexto_resultado": {"nombre_conciliacion": "Agosto revisado"}}
         row = ("remote", "company", "GT", "user", "bank", "account", "GTQ", "2026-08", "finalizado", "Ana", 2, [], result, "2026-08-31", "2026-09-01")
+        row += (self.json.dumps(self.account),)
         with patch("contared_api.direct_reconciliation.connection") as database:
             cursor = database.cursor.return_value.__enter__.return_value
             cursor.fetchall.return_value = [row]
             jobs = _database_saved_jobs(self.scope, account_id="account", job_id="remote")
         sql, params = cursor.execute.call_args.args
-        self.assertIn("empresa_id::text=%s AND pais_codigo=%s", sql)
+        self.assertIn("t.empresa_id::text=%s AND t.pais_codigo=%s", sql)
         self.assertEqual(params, ["company", "GT", "account", "remote"])
         self.assertEqual(jobs[0]["nombre"], "Agosto revisado")
+        self.assertEqual(jobs[0]["cuenta_seleccionada"], self.account)
 
     def test_opening_database_only_result_restores_metadata_without_fake_originals(self):
         from contared_api.direct_reconciliation import _load_persisted_job, _job_response
@@ -1357,7 +1422,7 @@ class DirectReconciliationHistoryTests(SimpleTestCase):
 
     def test_delete_removes_only_selected_database_job_and_local_snapshot(self):
         folder = self.write_job("delete-me")
-        job = self.json.loads((folder / "metadata.json").read_text())
+        job = self.json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
         request = APIRequestFactory().delete("/")
         force_authenticate(request, user=self.user)
         with patch("contared_api.direct_reconciliation._access", return_value=self.scope), patch("contared_api.direct_reconciliation._load_persisted_job", return_value=(folder, job)), patch("contared_api.direct_reconciliation.transaction.atomic"), patch("contared_api.direct_reconciliation.connection") as database:

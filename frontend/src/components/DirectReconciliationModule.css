@@ -341,3 +341,23 @@
   .difference-table thead th { background: #eee; color: #111827; white-space: normal; }
   .detail-case { break-inside: avoid; }
 }
+
+.history-card-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
+.history-card-header h2 { margin: 0; }
+.history-load-status { display: inline-flex; align-items: center; gap: 8px; border-radius: 999px; padding: 7px 12px; font-size: 13px; font-weight: 700; }
+.history-load-status.loading { color: #81570c; background: #fff4db; }
+.history-load-status.ready { color: #17643a; background: #e8f5ec; }
+.history-load-status.failed { color: #a31920; background: #fff0f0; }
+.history-spinner { width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: history-spin .8s linear infinite; }
+@keyframes history-spin { to { transform: rotate(360deg); } }
+.history-loading-preview { display: grid; gap: 14px; padding-top: 4px; }
+.history-loading-preview > div { height: 106px; border: 1px solid #e5e9ef; border-radius: 12px; background: linear-gradient(100deg, #f4f6f8 30%, #fff 48%, #f4f6f8 66%); background-size: 200% 100%; animation: history-shimmer 1.6s ease-in-out infinite; }
+@keyframes history-shimmer { to { background-position: -200% 0; } }
+.document-list.history-list { display: grid; gap: 16px; margin-top: 18px; }
+.document-list.history-list > li { padding: 18px; border: 1px solid #e2e7ed; border-radius: 12px; background: #fbfcfd; gap: 22px; }
+.document-list.history-list .history-job-identification { gap: 5px; line-height: 1.45; min-width: 0; overflow-wrap: anywhere; }
+.history-list .history-job-identification strong { margin-bottom: 3px; }
+.history-list .document-actions { flex-shrink: 0; flex-wrap: wrap; gap: 10px; }
+.history-empty { padding: 16px; border-radius: 10px; background: #f7f9fb; }
+@media (max-width: 850px) { .document-list.history-list > li { flex-direction: column; align-items: stretch; gap: 16px; } .history-list .document-actions { justify-content: flex-start; } }
+@media (prefers-reduced-motion: reduce) { .history-spinner, .history-loading-preview > div { animation: none; } }

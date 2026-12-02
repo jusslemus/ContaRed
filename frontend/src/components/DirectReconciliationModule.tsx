@@ -122,7 +122,10 @@ export default function DirectReconciliationModule(props: Props) {
   const [historyJobs, setHistoryJobs] = useState<Record<string, unknown>[]>([]);
   const [activeJobId, setActiveJobId] = useState("");
   const [activeJobSaved, setActiveJobSaved] = useState(false);
-  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(props.mode === "history");
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [historyReload, setHistoryReload] = useState(0);
   const [activeJobAccountId, setActiveJobAccountId] = useState("");
   const [apiError, setApiError] = useState("");
   const [activeResult, setActiveResult] = useState<Record<string, any> | null>(null);
@@ -208,20 +211,28 @@ export default function DirectReconciliationModule(props: Props) {
 
   useEffect(() => {
     if (!apiBaseUrl || props.mode !== "history") return;
+    const controller = new AbortController();
     setHistoryLoading(true);
+    setHistoryLoaded(false);
+    setHistoryError("");
     setApiError("");
-    const params = new URLSearchParams({ empresa_id: props.companyId, pais_codigo: props.countryCode, historial: "true" });
+    const params = new URLSearchParams({ empresa_id: props.companyId, pais_codigo: props.countryCode, historial: "true", resumen: "true" });
     if (props.cuentaId) params.set("cuenta_id", props.cuentaId);
     if (props.bancoId) params.set("banco_id", props.bancoId);
-    void fetch(`${apiBaseUrl}/api/v1/conciliaciones-directas/trabajos/?${params}`, { headers: authHeaders })
+    void fetch(`${apiBaseUrl}/api/v1/conciliaciones-directas/trabajos/?${params}`, { headers: authHeaders, signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error(await responseError(response, `No se pudo cargar el historial (HTTP ${response.status}).`));
         const payload = await response.json() as { trabajos: Record<string, unknown>[] };
-        setHistoryJobs(payload.trabajos ?? []);
+        if (!controller.signal.aborted) setHistoryJobs(payload.trabajos ?? []);
       })
-      .catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo cargar el historial."))
-      .finally(() => setHistoryLoading(false));
-  }, [apiBaseUrl, props.mode, props.companyId, props.countryCode, props.session.access_token, props.cuentaId, props.bancoId]);
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setHistoryError(error instanceof Error ? error.message : "No se pudo cargar el historial.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) { setHistoryLoading(false); setHistoryLoaded(true); }
+      });
+    return () => controller.abort();
+  }, [apiBaseUrl, props.mode, props.companyId, props.countryCode, props.session.access_token, props.cuentaId, props.bancoId, historyReload]);
 
   useEffect(() => {
     try {
@@ -752,7 +763,7 @@ export default function DirectReconciliationModule(props: Props) {
     <form onSubmit={(event) => { event.preventDefault(); void saveToHistory(); }}>
       <h2 id="save-reconciliation-title">Guardar conciliación</h2>
       <label>Nombre de la conciliación (opcional)
-        <input autoFocus type="text" maxLength={120} value={reconciliationName} onChange={(event) => setReconciliationName(event.target.value)} placeholder="Ej. Industrial · Agosto 2026 · Revisada" />
+        <input autoFocus type="text" maxLength={120} value={reconciliationName} onChange={(event) => setReconciliationName(event.target.value)} placeholder="Nombre opcional" />
       </label>
       <p>Si lo dejás vacío, se identificará por banco, cuenta y período.</p>
       {apiError && <p className="notice error" role="alert">{apiError}</p>}
@@ -796,10 +807,15 @@ export default function DirectReconciliationModule(props: Props) {
         onOpenSource={(filename) => void downloadSource(filename).catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo abrir el documento de origen."))}
         onReadSourceRow={readSourceRow}
       />}
-      <div className="direct-card">
-        <h2>Conciliaciones guardadas ({historyJobs.length})</h2>
+      <div className="direct-card history-card" aria-busy={historyLoading || !historyLoaded}>
+        <div className="history-card-header">
+          <h2>Conciliaciones guardadas{historyLoaded && !historyLoading && !historyError ? ` (${historyJobs.length})` : ""}</h2>
+          <span className={`history-load-status ${historyError ? "failed" : historyLoading || !historyLoaded ? "loading" : "ready"}`} role="status" aria-live="polite">
+            {historyError ? "No se pudo cargar" : historyLoading || !historyLoaded ? <><span className="history-spinner" aria-hidden="true" />Cargando historial...</> : "✓ Historial actualizado"}
+          </span>
+        </div>
         <p>Podés guardar varias conciliaciones de la misma cuenta y período. Las versiones anteriores se conservan.</p>
-        {historyLoading ? <p role="status">Cargando historial…</p> : !historyJobs.length ? <p>No hay conciliaciones guardadas para los filtros seleccionados.</p> : <ul className="document-list">
+        {historyError ? <div className="notice error" role="alert"><p>{historyError}</p><button type="button" className="secondary-button" onClick={() => setHistoryReload((value) => value + 1)}>Reintentar</button></div> : historyLoading || !historyLoaded ? <div className="history-loading-preview" aria-hidden="true"><div /><div /><div /></div> : !historyJobs.length ? <p className="history-empty">No hay conciliaciones guardadas para los filtros seleccionados.</p> : <ul className="document-list history-list">
           {historyJobs.map((job) => <li key={String(job.id)}>
             {(() => {
               const context = (job.contexto as Record<string, unknown> | undefined) ?? {};

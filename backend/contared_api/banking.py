@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 CUENTAS_GT_CONFIRMADAS = {
     "0040040592": ("Banco Industrial", "BIQ", "GTQ"),
     "0040040584": ("Banco Industrial", "BI$3", "GTQ"),
-    "090003566": ("Banco GYT Continental", "GYT", "GTQ"),
+    "09900003566": ("Banco GYT Continental", "GYT", "GTQ"),
     "901020461": ("Banco de América Central", "BAC", "GTQ"),
     "3445256003": ("Banco de Desarrollo Rural", "BANRURAL", "GTQ"),
 }

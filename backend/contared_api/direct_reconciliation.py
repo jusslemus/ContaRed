@@ -1387,7 +1387,7 @@ def _analyze_files(job_dir, country_code, period=None):
     _difference_explanation(result)
     bank_context = (result["banco"]["reconocimiento"]["contexto"] if result["banco"] else {})
     ledger_context = (result["libros"]["reconocimiento"]["contexto"] if result["libros"] else {})
-    detected_account = bank_context.get("cuenta_bancaria") or ledger_context.get("cuenta_bancaria") or ("0040040592" if country_code == "GT" else None)
+    detected_account = bank_context.get("cuenta_bancaria") or ledger_context.get("cuenta_bancaria")
     detected_currency = bank_context.get("moneda_codigo") or ledger_context.get("moneda_codigo")
     canonical_gt = CUENTAS_GT_CONFIRMADAS.get(str(detected_account).strip()) if country_code == "GT" else None
     if canonical_gt:
@@ -1395,7 +1395,7 @@ def _analyze_files(job_dir, country_code, period=None):
         detected_currency = canonical_gt[2]
     if not detected_currency and country_code == "GT":
         detected_currency = "GTQ"
-    detected_bank = canonical_gt[0] if canonical_gt else bank_context.get("banco") or ("Banco Industrial" if country_code == "GT" and detected_account == "0040040592" else None)
+    detected_bank = canonical_gt[0] if canonical_gt else bank_context.get("banco")
     detected_period = period_hint or bank_context.get("periodo_declarado") or ledger_context.get("periodo_declarado")
     result["contexto_resultado"] = {
         "banco": detected_bank,
@@ -2204,11 +2204,37 @@ def _validate_job_account(scope, job, requested_account_id=None, validate_result
     return account, suggestion
 
 
-def _job_response(job_dir, job):
+def _normalize_job_identity(job):
+    result = job.setdefault("resultado", {})
+    context = dict(result.get("contexto_resultado") or {})
+    selected = job.get("cuenta_seleccionada") or {}
+    bank_context = ((result.get("banco") or {}).get("reconocimiento") or {}).get("contexto") or {}
+    period = bank_context.get("periodo_declarado") or context.get("periodo") or job.get("periodo_sugerido")
+    if selected.get("banco"):
+        context["banco"] = selected["banco"]
+    if selected.get("numero"):
+        context["cuenta"] = str(selected["numero"])
+        context["cuenta_operativa"] = str(selected["numero"])
+    if selected.get("moneda_codigo"):
+        context["moneda"] = selected["moneda_codigo"]
+    if period:
+        context["periodo"] = str(period)[:7]
+    name = job.get("nombre") or context.get("nombre_conciliacion") or ""
+    period_text = str(context.get("periodo") or "Período por confirmar")
+    if re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period_text):
+        months = ("Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre")
+        period_text = f"{months[int(period_text[5:7]) - 1]} {period_text[:4]}"
+    job["titulo"] = name or " · ".join((context.get("banco") or "Banco por confirmar", context.get("cuenta") or "Cuenta por confirmar", period_text))
+    result["contexto_resultado"] = context
+    return context
+
+
+def _job_response(job_dir, job, *, summary_only=False):
+    _normalize_job_identity(job)
     result = job.get("resultado") or {}
     summary = result.get("resumen") or {}
     applied = (summary.get("explicacion_diferencia") or {}).get("residual", {}).get("partidas_aplicadas", [])
-    if any(item.get("tipo") == "cheque_historico_cobrado" for item in applied):
+    if not summary_only and any(item.get("tipo") == "cheque_historico_cobrado" for item in applied):
         # Older results included cleared cheques in the balance adjustment.
         # Rebuild the displayed breakdown from the saved movement evidence.
         _difference_explanation(result)
@@ -2230,11 +2256,11 @@ def _job_response(job_dir, job):
         normalized_context["moneda"] = "GTQ"
     elif currency == "GTQ":
         normalized_context["moneda"] = "GTQ"
-    return {
+    response = {
         "id": job["id"],
         "estado": job["estado"],
         "progreso": job["progreso"],
-        "periodo_sugerido": job.get("periodo_sugerido"),
+        "periodo_sugerido": normalized_context.get("periodo") or job.get("periodo_sugerido"),
         "cuenta_sugerida": job.get("cuenta_sugerida"),
         "cuenta_id": job.get("cuenta_id"),
         "cuenta_seleccionada": job.get("cuenta_seleccionada"),
@@ -2261,20 +2287,33 @@ def _job_response(job_dir, job):
     }
 
 
-def _database_saved_jobs(scope, account_id="", bank_id="", job_id=""):
+    if summary_only:
+        response.pop("resultado", None)
+        response.pop("diagnosticos", None)
+    return response
+
+
+def _database_saved_jobs(scope, account_id="", bank_id="", job_id="", *, summary_only=False):
     query = """
-        SELECT id::text, empresa_id::text, pais_codigo, usuario_creador_id::text,
-               banco_id::text, cuenta_id::text, moneda_codigo,
-               to_char(periodo_sugerido, 'YYYY-MM'), estado, responsable_nombre,
-               version, progreso, resultado, creado_en, actualizado_en
-        FROM contared.trabajos_conciliacion_directa
-        WHERE empresa_id::text=%s AND pais_codigo=%s
+        SELECT t.id::text, t.empresa_id::text, t.pais_codigo, t.usuario_creador_id::text,
+               t.banco_id::text, t.cuenta_id::text, t.moneda_codigo,
+               to_char(t.periodo_sugerido, 'YYYY-MM'), t.estado, t.responsable_nombre,
+               t.version, t.progreso, t.resultado, t.creado_en, t.actualizado_en,
+               (SELECT jsonb_build_object('id', c.id::text, 'banco_id', c.banco_id::text,
+                   'banco', b.nombre, 'numero', c.numero, 'alias', c.alias, 'moneda_codigo', c.moneda_codigo)
+                FROM contared.cuentas_bancarias c JOIN contared.bancos b ON b.id=c.banco_id
+                WHERE c.id=t.cuenta_id AND c.empresa_id=t.empresa_id AND c.pais_codigo=t.pais_codigo)
+        FROM contared.trabajos_conciliacion_directa t
+        WHERE t.empresa_id::text=%s AND t.pais_codigo=%s
           AND estado IN ('finalizado','finalizado_con_pendientes','aprobado')
     """
+    if summary_only:
+        lightweight_result = "jsonb_build_object('contexto_resultado', t.resultado->'contexto_resultado', 'banco', jsonb_build_object('reconocimiento', jsonb_build_object('contexto', t.resultado#>'{banco,reconocimiento,contexto}')))"
+        query = query.replace("t.version, t.progreso, t.resultado, t.creado_en", f"t.version, t.progreso, {lightweight_result}, t.creado_en")
     params = [str(scope["company_id"]), scope["country_code"]]
     for column, value in (("cuenta_id", account_id), ("banco_id", bank_id), ("id", job_id)):
         if value:
-            query += f" AND {column}::text=%s"
+            query += f" AND t.{column}::text=%s"
             params.append(str(value))
     query += " ORDER BY actualizado_en DESC, id DESC"
     try:
@@ -2288,6 +2327,9 @@ def _database_saved_jobs(scope, account_id="", bank_id="", job_id=""):
         result = row[12] or {}
         if isinstance(result, str):
             result = json.loads(result)
+        selected = row[15] if len(row) > 15 else None
+        if isinstance(selected, str):
+            selected = json.loads(selected)
         context = result.get("contexto_resultado") or {}
         created = row[13].isoformat() if hasattr(row[13], "isoformat") else str(row[13] or "")
         updated = row[14].isoformat() if hasattr(row[14], "isoformat") else str(row[14] or "")
@@ -2299,6 +2341,7 @@ def _database_saved_jobs(scope, account_id="", bank_id="", job_id=""):
             "archivos": [], "nombre": context.get("nombre_conciliacion") or "",
             "titulo": context.get("nombre_conciliacion") or " · ".join(str(value) for value in (context.get("banco"), context.get("cuenta"), row[7]) if value),
             "recuperado_de_base": True,
+            "cuenta_seleccionada": selected,
         })
     return jobs
 
@@ -2326,6 +2369,7 @@ class DirectReconciliationListCreateView(APIView):
         cuenta_id = request.query_params.get("cuenta_id", "").strip()
         banco_id = request.query_params.get("banco_id", "").strip()
         jobs = []
+        compact = request.query_params.get("resumen") == "true"
         if root.exists():
             for metadata in sorted(root.glob("*/*/metadata.json"), reverse=True):
                 try:
@@ -2342,14 +2386,15 @@ class DirectReconciliationListCreateView(APIView):
                     if request.query_params.get("historial") == "true":
                         if job.get("estado") not in ("finalizado_con_pendientes", "finalizado", "aprobado"):
                             continue
-                    jobs.append(_job_response(metadata.parent, job))
+                    jobs.append(_job_response(metadata.parent, job, summary_only=compact))
                 except (json.JSONDecodeError, OSError):
                     continue
         if request.query_params.get("historial") == "true":
             local_ids = {str(item["id"]) for item in jobs}
-            for saved_job in _database_saved_jobs(scope, account_id=cuenta_id, bank_id=banco_id):
+            database_jobs = _database_saved_jobs(scope, account_id=cuenta_id, bank_id=banco_id, **({"summary_only": True} if compact else {}))
+            for saved_job in database_jobs:
                 if str(saved_job["id"]) not in local_ids:
-                    jobs.append(_job_response(_job_path(scope, saved_job["id"]), saved_job))
+                    jobs.append(_job_response(_job_path(scope, saved_job["id"]), saved_job, summary_only=compact))
         jobs.sort(key=lambda item: str(item.get("finalizado_en") or item.get("creado_en") or ""), reverse=True)
         return Response({"trabajos": jobs})
 
@@ -2731,19 +2776,8 @@ class DirectReconciliationDetailView(APIView):
             job["responsable_nombre"] = scope.get("user_name")
             job["finalizado_en"] = now
             job["actualizado_en"] = now
-            contexto = job.get("resultado", {}).get("contexto_resultado", {})
-            banco = contexto.get("banco") or "Banco por confirmar"
-            cuenta = contexto.get("cuenta") or "Cuenta por confirmar"
-            periodo = contexto.get("periodo") or job.get("periodo_sugerido") or "Período por confirmar"
-            if isinstance(periodo, str) and len(periodo) == 7 and periodo[4] == "-":
-                nombres = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"]
-                try:
-                    periodo_texto = f"{nombres[int(periodo[5:7]) - 1]} {periodo[:4]}"
-                except (ValueError, IndexError):
-                    periodo_texto = periodo
-            else:
-                periodo_texto = periodo
-            job["titulo"] = name or f"{banco} · {cuenta} · {periodo_texto}"
+            contexto = _normalize_job_identity(job)
+            job["periodo_sugerido"] = contexto.get("periodo") or job.get("periodo_sugerido")
             periodo_db = job.get("periodo_sugerido")
             if isinstance(periodo_db, str) and len(periodo_db) == 7:
                 periodo_db = f"{periodo_db}-01"
