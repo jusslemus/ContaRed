@@ -674,7 +674,13 @@ class DirectGuatemalaReconciliationTests(SimpleTestCase):
         }
         _dashboard_sections(result)
         proceso = result["proceso_conciliacion"]
-        self.assertTrue(proceso["alternativas_ambiguas"] or proceso["coincidencias_confirmadas"])
+        self.assertEqual(proceso["alternativas_ambiguas"], [])
+        self.assertEqual(len(proceso["agrupaciones_confirmadas"]), 1)
+        group = proceso["agrupaciones_confirmadas"][0]
+        self.assertTrue(group["verificado"])
+        self.assertEqual(group["banco_ids"], ["bank:0", "bank:1"])
+        self.assertEqual(group["contabilidad_ids"], ["books:0"])
+        self.assertEqual(proceso["movimientos_sin_contraparte"], {"banco": [], "contabilidad": []})
         claimed = {
             match["banco"].get("fila_origen")
             for match in proceso["coincidencias_confirmadas"]

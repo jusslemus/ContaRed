@@ -40,6 +40,8 @@ from contared_api.imports import (
 )
 from contared_api.reconciliation import Movement, propose_reconciliation, suggest_same_day_groups
 from contared_api.session_access import DatabaseUnavailable
+from contared_api.reconciliation_findings import build_findings, review_finding
+from contared_api.movement_rules import cheque_reference, is_bank_cheque, is_internal_transfer, is_transfer_exception, reference as _reference_key, reversal_references, same_cash_scope
 
 
 def _storage_root():
@@ -508,6 +510,7 @@ def _has_explicit_cancellation(movement):
         )
     return any(
         re.search(r"\b(cancel\w*|anul\w*|revers\w*|extorn\w*|void|reversal)\b", _normalized_text(value))
+        and not re.search(r"\b(?:no|sin)\s+(?:anul\w*|cancel\w*|revers\w*)\b", _normalized_text(value))
         for value in descriptions
         if value not in (None, "")
     )
@@ -518,8 +521,8 @@ def _pending_reversal_groups(items):
     for left_index, left in enumerate(items):
         left_movement = left.get("movimiento", {})
         left_amount = _parse_decimal(left_movement.get("monto"))
-        left_references = _movement_references(left_movement)
-        if left_amount is None or not left_references:
+        left_references = reversal_references(left_movement)
+        if left_amount is None or left_amount == 0 or not left_references:
             continue
         for right_index in range(left_index + 1, len(items)):
             right = items[right_index]
@@ -527,12 +530,22 @@ def _pending_reversal_groups(items):
             right_amount = _parse_decimal(right_movement.get("monto"))
             if right_amount != -left_amount:
                 continue
-            shared_references = left_references & _movement_references(right_movement)
+            if not same_cash_scope(left_movement, right_movement):
+                continue
+            shared_references = left_references & reversal_references(right_movement)
             cancellation_pair = (
                 _has_explicit_cancellation(left_movement)
                 != _has_explicit_cancellation(right_movement)
             )
-            if shared_references and cancellation_pair:
+            cancelled = left_movement if _has_explicit_cancellation(left_movement) else right_movement
+            issued = right_movement if cancelled is left_movement else left_movement
+            cancelled_date, issued_date = str(cancelled.get("fecha") or ""), str(issued.get("fecha") or "")
+            try:
+                cancelled_day, issued_day = date.fromisoformat(cancelled_date), date.fromisoformat(issued_date)
+                valid_dates = cancelled_date[:7] == issued_date[:7] and cancelled_day >= issued_day
+            except ValueError:
+                valid_dates = False
+            if shared_references and cancellation_pair and valid_dates:
                 candidates.append((left_index, right_index, sorted(shared_references)[0]))
 
     partners = {}
@@ -648,6 +661,17 @@ def _dashboard_sections(result):
             "valor_original": movement.get("datos_originales"),
         }
 
+    neutral = {"banco": set(), "contabilidad": set()}
+    reversals = {}
+    reversal_reviews = {}
+    for side, prefix, movements in (("banco", "bank", bank_movements), ("contabilidad", "books", book_movements)):
+        items = [{"id": f"{prefix}:{index}", "movimiento": movement, "fecha": movement.get("fecha"),
+                  "evidencia": evidence_of(movement)} for index, movement in enumerate(movements)]
+        groups, reviews, indexes = _pending_reversal_groups(items)
+        neutral[side] = indexes
+        reversals[side] = groups
+        reversal_reviews[side] = reviews
+
     def alternatives(movement):
         values = set()
         primary = _movement_reference(movement)
@@ -661,18 +685,22 @@ def _dashboard_sections(result):
                     or str(key).strip().casefold() in ("no. doc.", "numero de documento", "numero_transaccion")
                 ):
                     values.add(str(value).strip())
-        return values
+        return {_reference_key(value) for value in values if _reference_key(value)}
 
     bank_alts = [alternatives(movement) for movement in bank_movements]
     book_alts = [alternatives(movement) for movement in book_movements]
     canonical = {}
     for book_index, book_values in enumerate(book_alts):
+        if book_index in neutral["contabilidad"]:
+            continue
         book_amount = _parse_decimal(book_movements[book_index].get("monto"))
         candidate_refs = set()
         candidate_banks = []
         for shared in book_values:
             matched = []
             for bank_index, bank_values in enumerate(bank_alts):
+                if bank_index in neutral["banco"]:
+                    continue
                 bank_amount = _parse_decimal(bank_movements[bank_index].get("monto"))
                 if shared in bank_values and bank_amount is not None and bank_amount == book_amount:
                     matched.append(bank_index)
@@ -687,11 +715,33 @@ def _dashboard_sections(result):
             canonical[("bank", bank_index)] = f"ALT:{shared}"
             canonical[("books", book_index)] = f"ALT:{shared}"
 
+    # A shared reference also identifies a split entry, even when no individual
+    # line equals the total. Exact grouping is validated by the engine below.
+    for book_index, book_values in enumerate(book_alts):
+        if book_index in neutral["contabilidad"] or ("books", book_index) in canonical:
+            continue
+        shared = {value for value in book_values for index, bank_values in enumerate(bank_alts)
+                  if index not in neutral["banco"] and value in bank_values}
+        if len(shared) != 1:
+            continue
+        token = f"ALT:{next(iter(shared))}"
+        bank_indexes = [index for index, values in enumerate(bank_alts)
+                        if index not in neutral["banco"] and next(iter(shared)) in values]
+        if any(canonical.get(("bank", index), token) != token for index in bank_indexes):
+            continue
+        canonical[("books", book_index)] = token
+        for index in bank_indexes:
+            canonical[("bank", index)] = token
+
     engine_bank = []
     engine_books = []
     for side, movements, side_name in (("bank", bank_movements, "bank"), ("books", book_movements, "books")):
         target = engine_bank if side == "bank" else engine_books
         for index, movement in enumerate(movements):
+            if index in neutral["banco" if side == "bank" else "contabilidad"]:
+                continue
+            if side == "books" and is_transfer_exception(result, movement):
+                continue
             amount = _parse_decimal(movement.get("monto"))
             if amount is None:
                 continue
@@ -712,10 +762,11 @@ def _dashboard_sections(result):
 
     proposals = propose_reconciliation(engine_bank, engine_books)
     matches = []
+    confirmed_groups = []
     ambiguities = []
     mismatches = []
-    claimed_bank = set()
-    claimed_books = set()
+    claimed_bank = set(neutral["banco"])
+    claimed_books = set(neutral["contabilidad"])
     for proposal in proposals:
         bank_ids = proposal.bank_ids
         book_ids = proposal.book_ids
@@ -724,6 +775,15 @@ def _dashboard_sections(result):
             book_index = int(book_ids[0].split(":", 1)[1])
             bank = bank_movements[bank_index]
             book = book_movements[book_index]
+            book_number = cheque_reference(book, "contabilidad")
+            bank_number = cheque_reference(bank, "banco")
+            if is_bank_cheque(bank) and (not book_number or not bank_number or book_number != bank_number):
+                ambiguities.append({"criterio": "cheque_numero_distinto", "resultado": "Número de cheque distinto; requiere revisión",
+                    "banco_indices": [bank_index], "contabilidad_indices": [book_index],
+                    "banco_ids": [f"bank:{bank_index}"], "contabilidad_ids": [f"books:{book_index}"],
+                    "banco": [bank], "contabilidad": [book],
+                    "explicacion": "Fecha e importe no bastan para confirmar cheques con números distintos."})
+                continue
             rule_labels = {
                 "reference_amount": "Referencia e importe coincidentes",
                 "amount_date": "Fecha e importe coincidentes",
@@ -751,10 +811,29 @@ def _dashboard_sections(result):
                 "evidencia_banco": evidence_of(bank),
                 "evidencia_contabilidad": evidence_of(book),
                 "explicacion": proposal.explanation,
+                "naturaleza": "traslado_fondos" if is_internal_transfer(book) else None,
             })
             claimed_bank.add(bank_index)
             claimed_books.add(book_index)
-        elif proposal.rule in ("reference_amount", "amount_date", "reference_date_group", "ambiguous") and (bank_ids or book_ids):
+        elif proposal.rule == "reference_date_group":
+            bank_indexes = [int(item.split(":", 1)[1]) for item in bank_ids]
+            book_indexes = [int(item.split(":", 1)[1]) for item in book_ids]
+            group = {"criterio": "Referencia, fecha y suma exactas", "explicacion": proposal.explanation,
+                "banco_indices": bank_indexes, "contabilidad_indices": book_indexes,
+                "banco_ids": list(bank_ids), "contabilidad_ids": list(book_ids),
+                "banco": [bank_movements[index] for index in bank_indexes],
+                "contabilidad": [book_movements[index] for index in book_indexes],
+                "verificado": True}
+            check_numbers = {cheque_reference(bank_movements[index], "banco") for index in bank_indexes if is_bank_cheque(bank_movements[index])}
+            if check_numbers and ('' in check_numbers or any(cheque_reference(book_movements[index], "contabilidad") not in check_numbers for index in book_indexes)):
+                group["verificado"] = False
+                group["explicacion"] = "La suma coincide, pero los números de cheque no son inequívocos; requiere revisión."
+                ambiguities.append(group)
+                continue
+            confirmed_groups.append(group)
+            claimed_bank.update(bank_indexes)
+            claimed_books.update(book_indexes)
+        elif proposal.rule in ("reference_amount", "amount_date", "ambiguous") and (bank_ids or book_ids):
             ambiguities.append({
                 "criterio": proposal.rule,
                 "resultado": "Ambiguo; requiere revisión",
@@ -797,6 +876,7 @@ def _dashboard_sections(result):
     book_income_transit = [
         item for item in unmatched_books
         if (_parse_decimal(item["movimiento"].get("monto")) or Decimal("0")) > 0
+        and not is_internal_transfer(item["movimiento"])
     ]
     bank_income_pending = [
         item for item in unmatched_bank
@@ -808,14 +888,20 @@ def _dashboard_sections(result):
     ]
 
     result["proceso_conciliacion"] = {
+        "version_motor": 2,
         "coincidencias_confirmadas": matches,
+        "agrupaciones_confirmadas": confirmed_groups,
+        "anulaciones_identificadas": reversals,
+        "anulaciones_por_revisar": reversal_reviews,
         "alternativas_ambiguas": ambiguities,
         "diferencias_importe": mismatches,
         "movimientos_sin_contraparte": {"banco": unmatched_bank, "contabilidad": unmatched_books},
         "conteos": {
-            "cruces_confirmados": len(matches),
-            "movimientos_banco_consumidos": len(claimed_bank),
-            "movimientos_contabilidad_consumidos": len(claimed_books),
+            "cruces_confirmados": len(matches) + len(confirmed_groups),
+            "movimientos_banco_consumidos": len(claimed_bank - neutral["banco"]),
+            "movimientos_contabilidad_consumidos": len(claimed_books - neutral["contabilidad"]),
+            "anulaciones_banco": len(reversals["banco"]),
+            "anulaciones_contabilidad": len(reversals["contabilidad"]),
             "alternativas_ambiguas": len(ambiguities),
             "pendientes_banco": len([item for item in unmatched_bank]),
             "pendientes_contabilidad": len([item for item in unmatched_books]),
@@ -858,7 +944,7 @@ def _historical_cheques(path):
                 if cutoff_match:
                     cutoff = date(*(int(value) for value in (cutoff_match[3], cutoff_match[2], cutoff_match[1])))
                     declared_period = cutoff.strftime("%Y-%m")
-                elif any("MES DE " in value for value in values):
+                elif re.search(r"CHEQUES.*CIRCULA|MES DE ", text):
                     for year in range(2020, 2031):
                         for month_name, month in (
                             ("ENERO", 1), ("FEBRERO", 2), ("MARZO", 3), ("ABRIL", 4),
@@ -871,20 +957,21 @@ def _historical_cheques(path):
             headers_row = None
             column_indexes = None
             for row_number, row in enumerate(sheet.iter_rows(values_only=True), start=1):
-                normalized = [str(value).strip().upper() if value is not None else "" for value in row]
+                normalized = [_normalized_text(value).strip().upper() if value is not None else "" for value in row]
                 date_index = next((i for i, value in enumerate(normalized) if value == "FECHA"), None)
                 document_index = next((
                     i for i, value in enumerate(normalized)
-                    if value in {"NO. DOC.", "NO. DOC", "NO. REFERENCIA"}
+                    if value in {"NO. DOC.", "NO. DOC", "NO. REFERENCIA", "REFERENCIA", "NUMERO DE DOCUMENTO", "CHEQUE"}
                 ), None)
-                amount_index = next((i for i, value in enumerate(normalized) if value == "MONTO"), None)
+                amount_index = next((i for i, value in enumerate(normalized) if value in {"MONTO", "MONTO Q", "IMPORTE", "IMPORTE Q"}), None)
                 if date_index is not None and document_index is not None and amount_index is not None:
                     headers_row = row_number
-                    column_indexes = (date_index, document_index, amount_index)
+                    description_index = next((i for i, value in enumerate(normalized) if value == "DESCRIPCION"), 1)
+                    column_indexes = (date_index, document_index, amount_index, description_index)
                     break
             if headers_row is None:
                 continue
-            date_index, document_index, amount_index = column_indexes
+            date_index, document_index, amount_index, description_index = column_indexes
             for row_number, row in enumerate(
                 sheet.iter_rows(min_row=headers_row + 1, max_row=sheet.max_row, values_only=True),
                 start=headers_row + 1,
@@ -896,7 +983,7 @@ def _historical_cheques(path):
                     for value in row if value is not None
                 ):
                     continue
-                description = row[1] if len(row) > 1 else None
+                description = row[description_index] if len(row) > description_index else None
                 document = str(row[document_index]).strip() if row[document_index] is not None else ""
                 amount = _parse_decimal(row[amount_index])
                 if amount is None:
@@ -906,10 +993,10 @@ def _historical_cheques(path):
                     "descripcion": description,
                     "numero_documento": document,
                     "numero_cero": document in ("", "0"),
-                    "monto": str(amount),
+                    "monto": str(-abs(amount)),
                     "hoja": sheet.title,
                     "fila": row_number,
-                    "valor_original": list(row[:max(date_index, document_index, amount_index) + 1]),
+                    "valor_original": list(row),
                     "archivo": path.name,
                 })
         return {"periodo_corte": declared_period, "registros": records}
@@ -992,6 +1079,15 @@ def _analyze_files(job_dir, country_code, period=None):
                 recognition_context["cuenta_bancaria"] = account_digits
                 recognition_context["terminacion"] = account_digits[-4:]
         recognition_origin = recognition.get("origen_sugerido") if recognition.get("reconocido") else None
+        document_key = {"banco": "banco", "libros": "libros"}.get(recognition_origin)
+        if document_key and result.get(document_key) is not None:
+            previous_name = result[document_key]["nombre"]
+            kind = "mayor contable" if document_key == "libros" else "estado bancario"
+            raise ValidationError({"files": (
+                f"Se detectó más de un {kind}: {previous_name} y {source.name}. "
+                "Cada conciliación debe contener un estado bancario y un mayor contable de la misma cuenta. "
+                "Conciliá las cuentas por separado; no se combinaron sus saldos."
+            )})
         evidence = {
             "nombre": source.name,
             "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
@@ -1538,6 +1634,8 @@ def _reconciliation_adjustments(result):
             continue
         group = next((group for group in groups if item.get("tipo") in group["tipos"]), groups[-1])
         group[side] += effect if side == "banco" else -effect
+    pending_findings = [finding for finding in result.get("hallazgos_conciliacion", [])
+                        if finding.get("estado") == "por_revisar" and finding.get("importe") is not None]
     explained = sum((group["contabilidad"] - group["banco"] for group in groups), Decimal("0.00"))
     original = _parse_decimal(summary.get("diferencia_original"))
     pending_deposit_comparison = False
@@ -1557,13 +1655,28 @@ def _reconciliation_adjustments(result):
             groups[2]["concepto"] = "Diferencias por depósitos y centavos por revisar"
             explained += deposit_net
             pending_deposit_comparison = True
+    def serialized(items):
+        return [{"concepto": group["concepto"], "banco": str(group["banco"].quantize(Decimal("0.01"))),
+                 "contabilidad": str(group["contabilidad"].quantize(Decimal("0.01")))} for group in items]
+    proposed = [dict(group) for group in groups]
+    for finding in pending_findings:
+        group = proposed[2] if finding["tipo"] == "diferencia_por_centavos" else proposed[0]
+        group[str(finding["lado_ajuste"]).casefold()] += Decimal(finding["importe"])
+        group["concepto"] = "Diferencias por centavos por revisar" if finding["tipo"] == "diferencia_por_centavos" else "Ingresos sin contraparte por revisar"
+    proposed_total = sum((group["contabilidad"] - group["banco"] for group in proposed), Decimal("0.00"))
     return {
-        "grupos": [{"concepto": group["concepto"], "banco": str(group["banco"].quantize(Decimal("0.01"))),
-                    "contabilidad": str(group["contabilidad"].quantize(Decimal("0.01")))} for group in groups],
+        "grupos": serialized(groups),
         "diferencia_explicada": str(explained.quantize(Decimal("0.01"))),
         "importe_sin_explicar": str((original - explained).quantize(Decimal("0.01"))) if original is not None else None,
         "coincide_con_diferencia_original": original is not None and original == explained,
         "incluye_partidas_por_revisar": pending_deposit_comparison,
+        "cantidad_hallazgos_pendientes": sum(finding.get("estado") == "por_revisar" for finding in result.get("hallazgos_conciliacion", [])),
+        "diferencia_pendiente_verificada": summary.get("diferencia_residual_pendiente"),
+        "comparacion_propuesta": {
+            "grupos": serialized(proposed), "incluye_partidas_por_revisar": True,
+            "importe_sin_explicar": str((original - proposed_total).quantize(Decimal("0.01"))) if original is not None else None,
+            "diferencia_explicada": str(proposed_total.quantize(Decimal("0.01"))),
+        } if any(Decimal(f["importe"]) for f in pending_findings) else None,
     }
 
 
@@ -1596,6 +1709,11 @@ def _biq_cheques_en_circulacion(result):
         if item["movimiento"].get("codigo_tt") == "PP"
         and str(item["movimiento"].get("fecha") or "")[:7] == period
     }
+    for group in (result.get("proceso_conciliacion", {}).get("anulaciones_identificadas") or {}).get("contabilidad", []):
+        for item in group["movimientos"]:
+            movement = item["movimiento"]
+            if movement.get("codigo_tt") == "PP" and str(movement.get("fecha") or "")[:7] == period:
+                entries.setdefault(item["id"], {"movimiento_id": item["id"], "movimiento": movement, "evidencia": item.get("evidencia")})
     issues = {}
     cancellations = {}
     for movement_id, item in entries.items():
@@ -1692,7 +1810,11 @@ def _biq_cheques_en_circulacion(result):
         record = records[0]
         if record.get("cobro_identificado") or (number and (number, signed) in bank_numbers):
             continue
-        if not number and (not payee or signed in unresolved_bank_amounts):
+        history_id = f"cheque:{record.get('archivo')}:{record.get('hoja')}:{record.get('fila')}"
+        review = next((finding for finding in result.get("hallazgos_conciliacion", [])
+                       if finding["tipo"] == "cheque_historico_por_revisar"
+                       and any(row.get("id") == history_id for row in finding["filas"])), None)
+        if not number and signed in unresolved_bank_amounts and not (review and review["estado"] == "descartado"):
             continue
         matching_cancellations = [
             cancel_id for cancel_id, (_, cancel_number, cancel_payee, amount) in cancellations.items()
@@ -1741,14 +1863,26 @@ def _biq_cheques_en_circulacion(result):
 
 def _difference_explanation(result):
     summary = result.get("resumen", {})
+    if ((result.get("proceso_conciliacion") or {}).get("version_motor", 0) < 2
+            and "movimientos_banco" in result and "movimientos_libros" in result):
+        _dashboard_sections(result)
     proceso = result.get("proceso_conciliacion", {})
     original = _parse_decimal(summary.get("diferencia_original"))
     explanatory = []
     applied = []
     applied_effect = Decimal("0.00")
     _apply_reviewed_cheque_exclusions(result)
+    result["hallazgos_conciliacion"] = build_findings(result)
+    result["movimientos_revisados_ids"] = sorted({row["id"]
+        for finding in result["hallazgos_conciliacion"] if finding["estado"] == "confirmado"
+        for row in finding["filas"] if not finding["tipo"].startswith("cheque_")
+        or row["lado"] != "Banco" or row["id"] == finding["revision"].get("banco_id")})
     integration = _biq_cheques_en_circulacion(result)
     if integration is not None:
+        review_ids = {row.get("id") for finding in result["hallazgos_conciliacion"]
+                      if finding["tipo"] == "cheque_por_revisar" and finding["estado"] != "descartado" for row in finding["filas"]
+                      if row["lado"] == "Contabilidad"}
+        integration = [item for item in integration if item.get("id") not in review_ids]
         result["integracion_cheques"] = integration
         summary["partidas_conciliatorias"] = [
             item for item in summary.get("partidas_conciliatorias", []) if not item.get("integracion_biq")
@@ -1766,6 +1900,18 @@ def _difference_explanation(result):
             "afecta_residual": True,
             "integracion_biq": True,
         } for item in integration]
+    summary["partidas_conciliatorias"] = [item for item in summary.get("partidas_conciliatorias", []) if not item.get("hallazgo_confirmado")]
+    for finding in result["hallazgos_conciliacion"]:
+        if finding["estado"] != "confirmado" or finding.get("importe") is None:
+            continue
+        value = Decimal(finding["importe"])
+        evidence = {row["lado"]: row["evidencia"] for row in finding["filas"]}
+        summary["partidas_conciliatorias"].append({"id": finding["id"],
+            "tipo": "diferencia_por_centavos" if finding["tipo"] == "diferencia_por_centavos" else "deposito_transito",
+            "concepto": finding["explicacion"], "importe_con_signo": str(value), "lado": finding["lado_ajuste"],
+            "diferencia_signo": str(value if finding["lado_ajuste"] == "Banco" else -value),
+            "motivo": finding["revision"]["motivo"], "verificado": True, "afecta_residual": True,
+            "hallazgo_confirmado": True, "evidencia_banco": evidence.get("Banco"), "evidencia_contabilidad": evidence.get("Contabilidad")})
     for partida in summary.get("partidas_conciliatorias", []):
         amount = _parse_decimal(partida.get("importe_con_signo", partida.get("importe")))
         affects = bool(partida.get("afecta_residual")) and partida.get("tipo") != "cheque_historico_cobrado"
@@ -1811,6 +1957,8 @@ def _difference_explanation(result):
         total = Decimal("0")
         items = []
         for item in unmatched.get(side, []):
+            if item.get("movimiento_id") in result["movimientos_revisados_ids"]:
+                continue
             if side == "banco" and item.get("movimiento_id") in identified_historical_bank_ids:
                 continue
             movement = item.get("movimiento", {})
@@ -1996,7 +2144,7 @@ def _difference_explanation(result):
                 if breakdown_total is not None and original is not None else False
             ),
         },
-        "causa_determinada": bool(applied) and residual == 0,
+        "causa_determinada": bool(applied) and residual == 0 and not any(f["estado"] == "por_revisar" for f in result["hallazgos_conciliacion"]),
     }
     summary["cuadro_conciliacion"] = _reconciliation_adjustments(result)
 
@@ -2622,6 +2770,44 @@ class DirectReconciliationDetailView(APIView):
                 raise ValidationError({"detail": "No se pudo guardar el vínculo; el cambio en la cuenta se revirtió."}) from exc
             return Response(_job_response(job_dir, job))
 
+        if action == "resolver_hallazgo":
+            metadata = job_dir / "metadata.json"
+            original_job = None
+            written = False
+            try:
+                with transaction.atomic(), connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [str(job_id)])
+                    job = _read_json(metadata)
+                    if not job.get("cuenta_id") or str(request.data.get("cuenta_id")) != str(job["cuenta_id"]):
+                        raise ValidationError({"cuenta_id": "El trabajo no pertenece a la cuenta solicitada."})
+                    original_job = json.loads(json.dumps(job, ensure_ascii=False))
+                    result = job.get("resultado") or {}
+                    try:
+                        review_finding(result, request.data.get("hallazgo_id"), request.data.get("huella"),
+                            request.data.get("resolucion"), request.data.get("banco_id"), request.data.get("motivo"), scope, now)
+                    except ValueError as exc:
+                        raise ValidationError({"hallazgo": str(exc)}) from exc
+                    _difference_explanation(result)
+                    residual = result["resumen"].get("diferencia_residual_pendiente")
+                    has_pending = any(f["estado"] == "por_revisar" for f in result.get("hallazgos_conciliacion", []))
+                    if job.get("estado") in ("finalizado", "finalizado_con_pendientes"):
+                        job["estado"] = "finalizado_con_pendientes" if has_pending or _parse_decimal(residual) != 0 else "finalizado"
+                    job["actualizado_en"] = now
+                    cursor.execute("SELECT set_config('contared.actor_id', %s, true)", [scope["user_id"]])
+                    cursor.execute("""UPDATE contared.trabajos_conciliacion_directa
+                        SET resultado=%s::jsonb, diferenciado_residual=%s, estado=%s, actualizado_en=NOW()
+                        WHERE id=%s AND empresa_id=%s AND pais_codigo=%s""",
+                        [json.dumps(result, ensure_ascii=False), residual, job.get("estado"), job_id, scope["company_id"], scope["country_code"]])
+                    _write_json(metadata, job)
+                    written = True
+            except DatabaseError as exc:
+                if written:
+                    _write_json(metadata, original_job)
+                raise DatabaseUnavailable() from exc
+            except OSError as exc:
+                raise ValidationError({"detail": "No se pudo guardar la revisión del hallazgo."}) from exc
+            return Response(_job_response(job_dir, job))
+
         if action == "confirmar_revision":
             metadata = job_dir / "metadata.json"
             original_job = None
@@ -2771,7 +2957,8 @@ class DirectReconciliationDetailView(APIView):
             resumen = job.get("resultado", {}).get("resumen", {})
             residual = resumen.get("diferencia_residual_pendiente")
             residual_amount = _parse_decimal(residual)
-            job["estado"] = "finalizado_con_pendientes" if residual_amount is None or residual_amount != 0 else "finalizado"
+            pending_findings = any(f["estado"] == "por_revisar" for f in job.get("resultado", {}).get("hallazgos_conciliacion", []))
+            job["estado"] = "finalizado_con_pendientes" if residual_amount is None or residual_amount != 0 or pending_findings else "finalizado"
             job["responsable"] = scope["user_id"]
             job["responsable_nombre"] = scope.get("user_name")
             job["finalizado_en"] = now
@@ -3170,15 +3357,15 @@ class DirectReconciliationReportView(APIView):
         ]
         if balanced_values:
             rows.extend([
-                ["Depósitos en circulación", adjustment(deposits["contabilidad"]), adjustment(deposits["banco"]), Paragraph(
-                    "Importes aplicados por lado." if any(deposits.values()) else "Sin depósitos aplicados.", small,
+                [shared_groups[0]["concepto"], adjustment(deposits["contabilidad"]), adjustment(deposits["banco"]), Paragraph(
+                    "Comparación provisional; requiere revisión." if shared.get("incluye_partidas_por_revisar") else "Importes aplicados por lado." if any(deposits.values()) else "Sin depósitos aplicados.", small,
                 )],
                 ["Subtotal", money(book_subtotal), money(bank_subtotal), Paragraph("Saldos después de los depósitos aplicados.", small)],
                 ["Cheques en circulación", adjustment(checks["contabilidad"]), adjustment(checks["banco"]), Paragraph(
                     "Cheques pendientes de cobro verificados." if any(checks.values()) else "Sin partidas de cheques aplicadas.", small,
                 )],
             ])
-            rows.append(["Depósitos mal operados y centavos", adjustment(corrections["contabilidad"]), adjustment(corrections["banco"]), Paragraph("Diferencia neta de movimientos por revisar; sin asiento registrado." if shared.get("incluye_partidas_por_revisar") else "Importes verificados aplicados por lado.", small)])
+            rows.append([shared_groups[2]["concepto"], adjustment(corrections["contabilidad"]), adjustment(corrections["banco"]), Paragraph("Diferencia neta de movimientos por revisar; sin asiento registrado." if shared.get("incluye_partidas_por_revisar") else "Importes verificados aplicados por lado.", small)])
             if shared.get("incluye_partidas_por_revisar"):
                 for group in shared_groups[4:]:
                     rows.append([group["concepto"], adjustment(Decimal(group["contabilidad"])), adjustment(Decimal(group["banco"])), Paragraph("Partida pendiente de revisión; sin asiento registrado.", small)])
@@ -3191,7 +3378,7 @@ class DirectReconciliationReportView(APIView):
         else:
             rows.append(["Saldos ajustados", "—", "—", Paragraph("El resultado guardado no permite desglosar el ajuste por lado.", small)])
         rows.append(["Total de partidas", "", money(shared["diferencia_explicada"]), Paragraph("Suma neta de los ajustes.", small)])
-        rows.append(["Diferencia pendiente", "", money(shared["importe_sin_explicar"]), Paragraph("Diferencia original menos ajustes.", small)])
+        rows.append(["Diferencia con partidas por revisar" if shared.get("incluye_partidas_por_revisar") else "Diferencia pendiente", "", money(shared["importe_sin_explicar"]), Paragraph("Diferencia original menos partidas de la comparación." if shared.get("incluye_partidas_por_revisar") else "Diferencia original menos ajustes.", small)])
         rows.append(["Diferencia original entre Banco y Contabilidad", "", money(summary.get("diferencia_original")), Paragraph("Banco menos Contabilidad.", small)])
         header_small = ParagraphStyle("SummaryTableHeader", parent=small, textColor=colors.white)
         rows = [[Paragraph(str(row[0]), header_small if index == 0 else small), *row[1:]] for index, row in enumerate(rows)]
@@ -3202,7 +3389,7 @@ class DirectReconciliationReportView(APIView):
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
             ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
             ("FONTNAME", (0, -2), (-1, -1), "Helvetica-Bold"),
-            ("BACKGROUND", (0, -2), (-1, -2), colors.HexColor("#EAF4E8" if balanced_values and residual == 0 else "#F3F4F6")),
+            ("BACKGROUND", (0, -2), (-1, -2), colors.HexColor("#EAF4E8" if balanced_values and residual == 0 and not shared.get("cantidad_hallazgos_pendientes") else "#F3F4F6")),
             ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#FEF2F2" if residual not in (None, 0) else "#F9FAFB")),
             ("ALIGN", (1, 0), (2, -1), "RIGHT"),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -3223,7 +3410,26 @@ class DirectReconciliationReportView(APIView):
             ("FONTSIZE", (0, 2), (-1, 2), 8),
             ("TEXTCOLOR", (0, 2), (-1, 2), muted),
         ]))
-        story.extend([Paragraph("Cuadro de conciliación", heading), Spacer(1, 6), balance_table, Spacer(1, 8), signatures])
+        story.extend([Paragraph("Cuadro de conciliación", heading), Spacer(1, 6), balance_table])
+        if shared.get("cantidad_hallazgos_pendientes"):
+            story.append(Paragraph("Comparación con partidas por revisar. Un saldo coincidente no confirma los cruces ni registra correcciones. Ver el detalle en las páginas siguientes.", small))
+        story.extend([Spacer(1, 8), signatures])
+        proposal = shared.get("comparacion_propuesta")
+        if proposal:
+            story.extend([PageBreak(), Paragraph("Comparación propuesta · requiere revisión", heading), Spacer(1, 6),
+                Paragraph("Incluye ingresos y diferencias de importe pendientes de comprobar. No confirma cobros ni registra correcciones. El resumen general de la primera página conserva las partidas aplicadas.", small), Spacer(1, 8)])
+            proposal_rows = [["Concepto", "Contabilidad", "Banco"]]
+            for group in proposal["grupos"]:
+                proposal_rows.append([Paragraph(escape(group["concepto"]), small), adjustment(Decimal(group["contabilidad"])), adjustment(Decimal(group["banco"]))])
+            proposed_books = book_balance + sum((Decimal(g["contabilidad"]) for g in proposal["grupos"]), Decimal(0)) if book_balance is not None else None
+            proposed_bank = bank_balance + sum((Decimal(g["banco"]) for g in proposal["grupos"]), Decimal(0)) if bank_balance is not None else None
+            proposal_rows.append(["Saldos comparados", money(proposed_books), money(proposed_bank)])
+            proposal_rows.append(["Diferencia de la comparación", "", money(proposal["importe_sin_explicar"])])
+            proposal_table = Table(proposal_rows, colWidths=[4.1*inch, 1.6*inch, 1.6*inch], repeatRows=1)
+            proposal_table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), red), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+                ("GRID", (0,0), (-1,-1), .3, border), ("ALIGN", (1,1), (-1,-1), "RIGHT"),
+                ("VALIGN", (0,0), (-1,-1), "TOP"), ("TOPPADDING", (0,0), (-1,-1), 8), ("BOTTOMPADDING", (0,0), (-1,-1), 8)]))
+            story.append(proposal_table)
         integration = result.get("integracion_cheques") or []
         if integration:
             rows = [["Cheque / referencia", "Importe", "Archivo, hoja y fila de origen"]]
@@ -3238,6 +3444,37 @@ class DirectReconciliationReportView(APIView):
                 ("GRID", (0,0), (-1,-1), .3, border), ("VALIGN", (0,0), (-1,-1), "TOP"),
                 ("TOPPADDING", (0,0), (-1,-1), 6), ("BOTTOMPADDING", (0,0), (-1,-1), 6)]))
             story.extend([PageBreak(), Paragraph("Cheques pendientes de cobro al cierre", heading), Spacer(1, 6), cheque_table])
+
+        findings = [finding for finding in result.get("hallazgos_conciliacion", [])
+                    if not (finding["tipo"].startswith("cheque_") and finding["estado"] == "confirmado")]
+        if findings:
+            story.extend([PageBreak(), Paragraph("Detalle de partidas y revisión", heading), Spacer(1, 6)])
+            for finding in findings:
+                finding_story = []
+                label = finding["tipo"].replace("_", " ").capitalize()
+                finding_story.append(Paragraph(escape(f"{label} · {finding['estado'].replace('_', ' ')}"), card_label))
+                finding_story.append(Paragraph(escape(finding["explicacion"]), small))
+                finding_story.append(Paragraph(escape(finding["accion_sugerida"]), small))
+                if finding.get("importe") is not None:
+                    finding_story.append(Paragraph(escape(f"Efecto en {finding['lado_ajuste']}: {money(finding['importe'])}" + (" · Provisional" if finding["estado"] == "por_revisar" else "")), small))
+                rows = [["Lado / fecha", "Referencia", "Descripción / importe", "Archivo, hoja y fila"]]
+                for row in finding["filas"]:
+                    movement, source = row["movimiento"], row["evidencia"]
+                    original = movement.get("datos_originales") or {}
+                    reference = movement.get("numero_documento") or movement.get("numero_cheque") or original.get("Referencia 2") or movement.get("referencia") or "Sin número"
+                    rows.append([Paragraph(escape(f"{row['lado']} / {movement.get('fecha') or '-'}"), small),
+                        Paragraph(escape(str(reference)), small),
+                        Paragraph(escape(f"{movement.get('descripcion') or '-'} / {money(movement.get('monto'))}"), small),
+                        Paragraph(escape(f"{source.get('archivo') or '-'} / {source.get('hoja') or '-'} / fila {source.get('fila') or '-'}"), small)])
+                finding_table = Table(rows, colWidths=[1.2*inch, .8*inch, 3.1*inch, 2.2*inch], repeatRows=1)
+                finding_table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), red), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+                    ("GRID", (0,0), (-1,-1), .3, border), ("VALIGN", (0,0), (-1,-1), "TOP"),
+                    ("TOPPADDING", (0,0), (-1,-1), 6), ("BOTTOMPADDING", (0,0), (-1,-1), 6)]))
+                finding_story.extend([finding_table, Spacer(1, 12)])
+                if finding.get("revision"):
+                    review = finding["revision"]
+                    finding_story.append(Paragraph(escape(f"Revisión: {review.get('usuario_nombre') or 'Usuario'} / {review.get('fecha')} / {review.get('motivo')}"), small))
+                story.append(KeepTogether(finding_story))
 
         doc = SimpleDocTemplate(output, pagesize=letter, leftMargin=0.45*inch, rightMargin=0.45*inch,
                                 topMargin=0.4*inch, bottomMargin=0.45*inch, title="Resumen de conciliación")
@@ -3328,6 +3565,47 @@ class DirectReconciliationReportView(APIView):
         yield ("Diferencia residual pendiente", summary.get("diferencia_residual_pendiente") or "No disponible")
         for diagnosis in result.get("diagnosticos", []):
             yield (diagnosis["codigo"], diagnosis["mensaje"])
+
+    def _resolved_audit_sheet(self, workbook, result):
+        process = result.get("proceso_conciliacion") or {}
+        rows = []
+        for side in ("banco", "contabilidad"):
+            for group in (process.get("anulaciones_identificadas") or {}).get(side, []):
+                for item in group.get("movimientos", []):
+                    rows.append((group["id"], "Anulación compensada · neto cero", side, item["movimiento"], item.get("evidencia") or {}))
+        for index, group in enumerate(process.get("agrupaciones_confirmadas", [])):
+            if not group.get("verificado"):
+                continue
+            # Collected cheques stay out of report lists, as in the cheque sheet.
+            if any(is_bank_cheque(m) and (_parse_decimal(m.get("monto")) or 0) < 0 for m in group.get("banco", [])):
+                continue
+            for side in ("banco", "contabilidad"):
+                for movement in group.get(side, []):
+                    rows.append((f"agrupacion:{index + 1}", "Agrupación confirmada", side, movement, {}))
+        if not rows:
+            return
+        sheet = workbook.create_sheet("Anulaciones y agrupaciones")
+        sheet.append(["Grupo", "Estado", "Lado", "Fecha", "Referencia", "Descripción", "Importe con signo", "Archivo", "Hoja", "Fila"])
+        for identifier, status, side, movement, evidence in rows:
+            evidence = {**(movement.get("datos_originales") or {}), **evidence}
+            sheet.append([identifier, status, "Banco" if side == "banco" else "Contabilidad",
+                movement.get("fecha"), movement.get("referencia"), movement.get("descripcion"),
+                _parse_decimal(movement.get("monto")), evidence.get("archivo"), evidence.get("hoja"),
+                evidence.get("fila") or movement.get("fila_origen")])
+        for row in sheet:
+            for cell in row:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+        for cell in sheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="801A1E")
+        for index, width in enumerate((32, 30, 18, 14, 20, 48, 20, 48, 18, 10), 1):
+            sheet.column_dimensions[get_column_letter(index)].width = width
+        for row in sheet.iter_rows(min_row=2):
+            row[6].number_format = '#,##0.00;[Red]-#,##0.00'
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
 
     def _xlsx(self, scope, job, result):
         workbook = Workbook()
@@ -3634,6 +3912,7 @@ class DirectReconciliationReportView(APIView):
             cheque_sheet.cell(row, 3).number_format = 'dd/mm/yyyy'
             cheque_sheet.cell(row, 4).number_format = '@'
 
+        self._resolved_audit_sheet(workbook, result)
         for sheet in workbook.worksheets:
             sheet.sheet_properties.pageSetUpPr.fitToPage = True
             sheet.page_margins.left = 0.25
@@ -3767,6 +4046,7 @@ class DirectReconciliationReportView(APIView):
         summary.append(["Movimientos Banco consumidos", counts.get("movimientos_banco_consumidos", 0)])
         summary.append(["Movimientos Contabilidad consumidos", counts.get("movimientos_contabilidad_consumidos", 0)])
         summary.append(["Alternativas ambiguas", counts.get("alternativas_ambiguas", 0)])
+        self._resolved_audit_sheet(workbook, result)
         output = BytesIO()
         workbook.save(output)
         return output

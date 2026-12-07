@@ -1,3 +1,4 @@
+import { unmatchedMovements } from "./unmatchedMovements";
 import { useEffect, useRef, useState } from "react";
 
 type Props = {
@@ -17,6 +18,7 @@ type Props = {
   canEdit?: boolean;
   onResolveClosingBalance?: (resolution: { tipo: "confirmar" | "manual"; saldo?: string; motivo?: string }) => Promise<void>;
   onConfirmObservation?: (index: number, code: string) => Promise<void>;
+  onReviewFinding?: (review: { hallazgo_id: string; huella: string; resolucion: string; banco_id?: string; motivo: string }) => Promise<void>;
   onReplaceClosingFile?: (filename?: string) => void;
   onOpenPreviousReconciliation?: (jobId: string, accountId: string) => void;
   onOpenSource?: (filename: string) => void;
@@ -141,42 +143,15 @@ const movementGlossary = {
   "Cheque cobrado": "Hay una salida en Banco asociada a un cheque. El caso indica si el cobro se identificó o sigue por confirmar.",
   "Cheque en circulación": "El cheque viene de este mes o de un corte anterior y todavía no se ha identificado su cobro.",
   "Depósito en circulación": "Es un depósito registrado en Contabilidad que aún no se ha encontrado en Banco.",
-  "Anulación en el sistema": "Hay movimientos en Contabilidad que se compensan o podrían corresponder a una anulación. El caso indica si se identificó la reversión.",
+  "Anulación en el sistema": "Un cargo y un abono de la misma cuenta, referencia e importe se compensan. Su efecto es cero; la evidencia queda disponible.",
+  "Traslado de fondos": "Movimiento entre cuentas propias. Cada cuenta concilia su movimiento con su banco; los saldos de cuentas distintas no se compensan entre sí.",
   "Cheque rechazado": "La descripción indica un posible rechazo o devolución. Revisá la evidencia del caso.",
   "Agrupación de movimientos": "Varias partidas podrían corresponder a un solo registro. Por ejemplo, dos depósitos del mismo día que suman el importe registrado en Contabilidad.",
   "Sin contraparte": "El movimiento aparece de un lado y el sistema todavía no encontró con qué cruzarlo del otro lado.",
 };
 
-function processPendingRows(process: RowData, difference: RowData, side: ProcessSide) {
-  const rows = new Map<string, { movement: RowData; status: ProcessStatusLabel }>();
-  for (const [index, item] of (process.movimientos_sin_contraparte?.[side] ?? []).entries()) {
-    const id = item.movimiento_id ?? `${side}-sin-cruce-${index}`;
-    rows.set(id, { movement: item.movimiento ?? item, status: "Sin coincidencia" });
-  }
-
-  const markForReview = (id: string, movement: RowData) => {
-    rows.set(id, { movement: rows.get(id)?.movement ?? movement, status: "Por confirmar" });
-  };
-  const prefix = side === "banco" ? "bank" : "books";
-  for (const group of [...(process.alternativas_ambiguas ?? []), ...(process.diferencias_importe ?? [])]) {
-    (group[side] ?? []).forEach((movement: RowData, index: number) => {
-      const sourceIndex = group[`${side}_indices`]?.[index];
-      const id = group[`${side}_ids`]?.[index] ?? (sourceIndex == null ? null : `${prefix}:${sourceIndex}`);
-      if (id) markForReview(id, movement);
-    });
-  }
-  for (const candidate of difference.candidatos ?? []) {
-    for (const item of candidate[side] ?? []) {
-      if (item.id && item.movimiento) markForReview(item.id, item.movimiento);
-    }
-  }
-  for (const item of difference.partidas_explicativas ?? []) {
-    if (side === "banco" && item.tipo === "cheque_historico_cobrado" && item.verificada) {
-      const row = rows.get(item.id);
-      if (row) row.status = "Cheque cobrado";
-    }
-  }
-  return Array.from(rows, ([id, row]) => ({ id, ...row })).filter((row) => row.status !== "Cheque cobrado" && !(side === "banco" && String(row.movement.codigo_tt ?? "").toUpperCase() === "CQ"));
+function processPendingRows(result: RowData, side: ProcessSide) {
+  return unmatchedMovements(result)[side];
 }
 
 function ProcessStatus({ status }: { status: ProcessStatusLabel }) {
@@ -205,6 +180,26 @@ function isCheck(movement: RowData, countryCode: Props["countryCode"]) {
 
 function isRejectedCheck(row: DetailRow, countryCode: Props["countryCode"]) {
   return isCheck(row.movement, countryCode) && /\b(rechaz\w*|devuelt\w*|rechazo|devoluci[oó]n)\b/i.test(row.movement.descripcion ?? "");
+}
+
+function resolvedCases(result: RowData, countryCode: Props["countryCode"]): DetailCase[] {
+  const process = result.proceso_conciliacion ?? {};
+  const entries: DetailCase[] = [];
+  for (const [side, label] of [["banco", "Banco"], ["contabilidad", "Contabilidad"]] as const) {
+    for (const group of process.anulaciones_identificadas?.[side] ?? []) {
+      if (Number(group.neto) !== 0) continue;
+      entries.push({ kind: "Anulación en el sistema", status: "Compensada · neto cero",
+        note: group.motivo, rows: (group.movimientos ?? []).map((item: RowData) => detailRow(label, item)) });
+    }
+  }
+  for (const group of process.agrupaciones_confirmadas ?? []) {
+    if (!group.verificado) continue;
+    const rows = (["banco", "contabilidad"] as const).flatMap(side => (group[side] ?? []).map((movement: RowData) =>
+      detailRow(side === "banco" ? "Banco" : "Contabilidad", { movimiento: movement })));
+    if (rows.some((row: DetailRow) => row.side === "Banco" && Number(row.movement.monto) < 0 && isCheck(row.movement, countryCode))) continue;
+    entries.push({ kind: "Agrupación de movimientos", status: "Cruce confirmado", note: group.criterio, rows });
+  }
+  return entries;
 }
 
 function classifyDetail(result: RowData, countryCode: Props["countryCode"]) {
@@ -266,13 +261,20 @@ function classifyDetail(result: RowData, countryCode: Props["countryCode"]) {
     const rejected = rows.some((row) => isRejectedCheck(row, countryCode));
     const collected = !rejected && Number(rows[0].movement.monto) < 0 && rows.some((row) => isCheck(row.movement, countryCode));
     if (collected) continue;
-    const kind = rejected ? "Cheque rechazado" : "Conciliado";
+    const kind = rejected ? "Cheque rechazado" : match.naturaleza === "traslado_fondos" ? "Traslado de fondos" : "Conciliado";
     const entry = { kind, status: rejected ? "Cruce confirmado · revisar devolución" : "Cruce confirmado", rows, note: match.criterio };
     cases.push(entry);
 
   }
 
-  for (const group of difference.pendientes?.contabilidad?.reversiones_identificadas ?? []) {
+  cases.push(...resolvedCases(result, countryCode));
+  for (const side of ["banco", "contabilidad"]) for (const group of process.anulaciones_identificadas?.[side] ?? []) {
+    for (const item of group.movimientos ?? []) if (item.id) classified.add(item.id);
+  }
+  for (const group of process.agrupaciones_confirmadas ?? []) {
+    if (group.verificado) for (const side of ["banco", "contabilidad"]) for (const id of group[`${side}_ids`] ?? []) classified.add(id);
+  }
+  for (const group of (process.anulaciones_identificadas ? [] : difference.pendientes?.contabilidad?.reversiones_identificadas ?? [])) {
     if ((group.movimientos ?? []).some((item: RowData) => integratedIds.has(item.id))) continue;
     const rows = (group.movimientos ?? []).map((item: RowData) => {
       if (item.id) classified.add(item.id);
@@ -354,13 +356,102 @@ function DetailCaseList({ entries, currency, onOpenSource }: { entries: DetailCa
   </div>;
 }
 
-function ReconciliationDetail({ result, currency, countryCode, context, initialTab, onClose, onPrint, onOpenSource, onOpenPrevious }: {
+function UnmatchedMovementList({ result, currency, onOpenSource, onReadSourceRow }: {
+  result: RowData; currency: string; onOpenSource?: Props["onOpenSource"]; onReadSourceRow?: Props["onReadSourceRow"];
+}) {
+  const pending = unmatchedMovements(result);
+  const count = pending.banco.length + pending.contabilidad.length;
+  return <section className="unmatched-section" aria-labelledby="unmatched-title">
+    <div className="unmatched-heading"><h4 id="unmatched-title">Movimientos sin conciliar ({count})</h4><span className={count ? "process-status process-status-review" : "process-status status-ready"}>{count ? "Pendientes de cruce" : "Sin pendientes"}</span></div>
+    <p className="empty-copy">Movimientos que no tienen un cruce confirmado entre Banco y Contabilidad.</p>
+    {!count ? <p className="empty-copy">No hay movimientos sin conciliar en este resultado.</p> : (["banco", "contabilidad"] as const).map((side) => <div className="unmatched-side" key={side}>
+      <h5>{side === "banco" ? "Banco" : "Contabilidad"} ({pending[side].length})</h5>
+      {!pending[side].length ? <p className="empty-copy">Sin movimientos pendientes en este lado.</p> : <div className="difference-table-scroll"><table className="difference-table unmatched-table">
+        <thead><tr><th>Fecha</th><th>Referencia / cheque</th><th>Descripción</th><th className="money">Importe</th><th>Estado</th><th>Detalle de origen</th></tr></thead>
+        <tbody>{pending[side].map(({ id, movement, evidence, status, note }) => {
+          const row = Number(evidence.fila ?? movement.fila_origen);
+          const canRead = evidence.archivo && evidence.hoja && Number.isInteger(row) && row > 0;
+          return <tr key={id}>
+            <td>{movement.fecha ?? "No disponible"}</td><td>{movement.numero_cheque || movement.referencia || movement.numero_transaccion || "Sin referencia"}</td>
+            <td>{movement.descripcion || movement.beneficiario || "Sin descripción"}</td><td className="money">{formatMoney(movement.monto, currency)}</td>
+            <td><ProcessStatus status={status} />{note && <small className="unmatched-note">{note}</small>}</td>
+            <td><Evidence evidence={evidence} movement={movement} onOpenSource={onOpenSource} />{canRead && onReadSourceRow && <SourceRowPreview source={{ archivo: String(evidence.archivo), hoja: String(evidence.hoja), fila: row }} onRead={onReadSourceRow} />}</td>
+          </tr>;
+        })}</tbody>
+      </table></div>}
+    </div>)}
+  </section>;
+}
+
+const findingLabels: Record<string, string> = {
+  cheque_por_revisar: "Cheque con datos por verificar", cheque_historico_por_revisar: "Cheque del arrastre sin identificar",
+  diferencia_por_centavos: "Diferencia por centavos", deposito_fecha_distinta: "Depósito con fecha distinta",
+  deposito_agrupado: "Posible depósito agrupado", deposito_cruce_probable: "Posible cruce de ingresos",
+  deposito_solo_banco: "Ingreso solo en banco", deposito_solo_libros: "Ingreso solo en libros",
+  deposito_importe_por_revisar: "Depósito con importe distinto",
+  traslado_fondos_por_revisar: "Traslado de fondos por verificar", traslado_no_habilitado: "Traslado de Promerica por verificar",
+};
+
+function FindingCard({ finding, currency, onOpenSource, onReadSourceRow, onReview }: {
+  finding: RowData; currency: string; onOpenSource?: Props["onOpenSource"];
+  onReadSourceRow?: Props["onReadSourceRow"]; onReview?: Props["onReviewFinding"];
+}) {
+  const [reason, setReason] = useState("");
+  const [bankId, setBankId] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const cheque = String(finding.tipo).startsWith("cheque_");
+  const needsDocument = String(finding.tipo).startsWith("traslado_") || finding.tipo === "deposito_importe_por_revisar";
+  async function resolve(resolucion: string) {
+    if (!onReview || saving) return;
+    setError(""); setSaving(true);
+    try {
+      await onReview({ hallazgo_id: finding.id, huella: finding.huella, resolucion, banco_id: bankId, motivo: reason });
+      setReason("");
+    } catch (failure) { setError(failure instanceof Error ? failure.message : "No se pudo guardar la revisión."); }
+    finally { setSaving(false); }
+  }
+  return <details className="reconciliation-finding">
+    <summary>{findingLabels[finding.tipo] ?? "Movimiento por revisar"}<span>{finding.estado === "por_revisar" ? "Por revisar" : finding.estado === "confirmado" ? "Confirmado" : "Observación descartada"}</span></summary>
+    <p>{finding.explicacion}</p><p>{finding.accion_sugerida}</p>
+    {finding.importe != null && <p><strong>Efecto en {finding.lado_ajuste}: {formatMoney(finding.importe, currency)}</strong>{finding.estado === "por_revisar" && " · Provisional"}</p>}
+    <div className="difference-table-scroll"><table className="difference-table"><thead><tr><th>Lado</th><th>Fecha</th><th>Referencia</th><th>Descripción</th><th>Importe</th><th>Origen</th></tr></thead>
+      <tbody>{(finding.filas ?? []).map((item: RowData) => {
+        const m = item.movimiento ?? {}; const e = item.evidencia ?? {}; const sourceRow = Number(e.fila);
+        return <tr key={`${item.lado}:${item.id}`}><td>{item.lado}</td><td>{m.fecha ?? "Sin fecha"}</td><td>{m.numero_documento || m.numero_cheque || m.datos_originales?.["Referencia 2"] || m.referencia || "Sin número"}</td><td>{m.descripcion}</td><td className="money">{formatMoney(m.monto, currency)}</td><td><Evidence evidence={e} onOpenSource={onOpenSource} />{e.archivo && e.hoja && Number.isInteger(sourceRow) && sourceRow > 0 && onReadSourceRow && <SourceRowPreview source={{ archivo: e.archivo, hoja: e.hoja, fila: sourceRow }} onRead={onReadSourceRow} />}</td></tr>;
+      })}</tbody></table></div>
+    {finding.revision && <p className="muted">{finding.revision.usuario_nombre ?? "Usuario"} · {formatLocalDate(finding.revision.fecha)} · {finding.revision.motivo}</p>}
+    {onReview && <div className="finding-review-form">
+      {cheque && <label>Cobro que se verificó<select value={bankId} onChange={e => setBankId(e.target.value)} disabled={saving}><option value="">Seleccionar cobro</option>{(finding.filas ?? []).filter((r: RowData) => r.lado === "Banco").map((r: RowData) => <option key={r.id} value={r.id}>{r.movimiento.referencia} · {formatMoney(r.movimiento.monto, currency)} · {r.movimiento.fecha}</option>)}</select></label>}
+      <label>Motivo y comprobante revisado<textarea maxLength={1000} value={reason} onChange={e => setReason(e.target.value)} disabled={saving} /></label>
+      <p className="muted">La revisión conserva los documentos originales. Si corregís el mayor, cargá el archivo actualizado y recalculá.</p>
+      {needsDocument && <p className="muted">Para confirmar el cruce, completá o corregí los documentos y recalculá.</p>}
+      <div className="finding-actions">{!needsDocument && <button type="button" disabled={saving || !reason.trim() || (cheque && !bankId)} onClick={() => void resolve("confirmado")}>{saving ? "Guardando…" : cheque ? "Confirmar cobro verificado" : "Confirmar observación"}</button>}<button type="button" className="quiet-button" disabled={saving || !reason.trim()} onClick={() => void resolve("descartado")}>No corresponde</button></div>
+      {error && <p role="alert" className="error-copy">{error}</p>}
+    </div>}
+  </details>;
+}
+
+function FindingList({ result, currency, filter, onOpenSource, onReadSourceRow, onReview }: {
+  result: RowData; currency: string; filter?: "cheques" | "depositos"; onOpenSource?: Props["onOpenSource"];
+  onReadSourceRow?: Props["onReadSourceRow"]; onReview?: Props["onReviewFinding"];
+}) {
+  const entries = (result.hallazgos_conciliacion ?? []).filter((f: RowData) => {
+    const cheque = String(f.tipo).startsWith("cheque_");
+    return !(cheque && f.estado === "confirmado") && (!filter || (filter === "cheques" ? cheque : !cheque && !String(f.tipo).startsWith("traslado_")));
+  });
+  return entries.length ? <section className="reconciliation-findings"><h4>Revisión de partidas ({entries.length})</h4><p>Estos casos muestran por qué hay diferencias. Los cruces propuestos necesitan comprobación.</p>{entries.map((finding: RowData) => <FindingCard key={finding.id} finding={finding} currency={currency} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} onReview={onReview} />)}</section> : null;
+}
+
+function ReconciliationDetail({ result, currency, countryCode, context, initialTab, onClose, onPrint, onOpenSource, onOpenPrevious, onReadSourceRow, onReviewFinding }: {
   result: RowData; currency: string; countryCode: Props["countryCode"]; context: string;
   initialTab: DetailTab;
   onClose: () => void; onPrint?: Props["onPrint"]; onOpenSource?: Props["onOpenSource"];
-  onOpenPrevious?: (jobId: string) => void;
+  onOpenPrevious?: (jobId: string) => void; onReadSourceRow?: Props["onReadSourceRow"];
+  onReviewFinding?: Props["onReviewFinding"];
 }) {
   const [tab, setTab] = useState(initialTab);
+  const [showProposed, setShowProposed] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const element = dialog.current;
@@ -384,7 +475,9 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
     if (String(item.lado).toLowerCase() === "banco") adjustment.banco += Math.round(effect * 100);
     if (String(item.lado).toLowerCase() === "contabilidad") adjustment.contabilidad -= Math.round(effect * 100);
   }
-  const sharedGroups = summary.cuadro_conciliacion?.grupos;
+  const displayedComparison = showProposed && summary.cuadro_conciliacion?.comparacion_propuesta
+    ? summary.cuadro_conciliacion.comparacion_propuesta : summary.cuadro_conciliacion;
+  const sharedGroups = displayedComparison?.grupos;
   if (Array.isArray(sharedGroups) && sharedGroups.length >= adjustments.length) {
     sharedGroups.forEach((group: RowData, index: number) => {
       const value = { label: String(group.concepto), types: [] as string[], banco: Math.round(Number(group.banco) * 100), contabilidad: Math.round(Number(group.contabilidad) * 100) };
@@ -438,6 +531,7 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
         {onPrint && tab !== "movimientos" && <button type="button" className="secondary-button" onClick={onPrint}>Imprimir {detailTabs[tab].toLowerCase()}</button>}
       </div>
       {tab === "resumen" && <>
+        {summary.cuadro_conciliacion?.comparacion_propuesta && <label className="finding-preview-toggle"><input type="checkbox" checked={showProposed} onChange={event => setShowProposed(event.target.checked)} /> Ver comparación incluyendo partidas por revisar</label>}
         <div className="difference-table-scroll"><table className="difference-table">
           <thead><tr><th>Concepto</th><th className="money">Contabilidad</th><th className="money">Banco</th></tr></thead>
           <tbody>
@@ -458,13 +552,14 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
                 <td className="money">{formatAdjustment(item.banco)}</td>
               </tr>;
             })}
-            <tr><th scope="row">{summary.cuadro_conciliacion?.incluye_partidas_por_revisar ? "Saldos comparados" : "Saldos ajustados"}</th><td className="money">{formatMoney(adjusted(summary.saldo_final_contabilidad, amounts.contabilidad), currency)}</td><td className="money">{formatMoney(adjusted(summary.saldo_final_banco, amounts.banco), currency)}</td></tr>
+            <tr><th scope="row">{displayedComparison?.incluye_partidas_por_revisar ? "Saldos comparados" : "Saldos ajustados"}</th><td className="money">{formatMoney(adjusted(summary.saldo_final_contabilidad, amounts.contabilidad), currency)}</td><td className="money">{formatMoney(adjusted(summary.saldo_final_banco, amounts.banco), currency)}</td></tr>
             <tr><th scope="row" colSpan={2}>Total de partidas</th><td className="money">{formatMoney(explainedCents / 100, currency)}</td></tr>
-            <tr><th scope="row" colSpan={2}>Diferencia pendiente</th><td className="money">{formatMoney(unexplainedCents / 100, currency)}</td></tr>
+            <tr><th scope="row" colSpan={2}>{displayedComparison?.incluye_partidas_por_revisar ? "Diferencia con partidas por revisar" : "Diferencia pendiente"}</th><td className="money">{formatMoney(unexplainedCents / 100, currency)}</td></tr>
             <tr><th scope="row" colSpan={2}>Diferencia original entre Banco y Contabilidad</th><td className="money"><strong>{formatMoney(summary.diferencia_original, currency)}</strong></td></tr>
           </tbody>
         </table></div>
-        <p>{deposits.length} casos en Depósitos{pendingChecks.length > 0 && <>
+        {summary.cuadro_conciliacion?.cantidad_hallazgos_pendientes > 0 && <p className="difference-note">Hay {summary.cuadro_conciliacion.cantidad_hallazgos_pendientes} partidas por revisar. Los importes provisionales permiten comparar los saldos; no confirman cobros ni correcciones. <button type="button" className="detail-button" onClick={() => setTab("movimientos")}>Revisar partidas</button></p>}
+        <p>{result.hallazgos_conciliacion ? result.hallazgos_conciliacion.filter((f: RowData) => !String(f.tipo).startsWith("cheque_") && !String(f.tipo).startsWith("traslado_") && f.estado !== "descartado").length : deposits.length} casos en Depósitos{pendingChecks.length > 0 && <>
           {" · "}<button type="button" className="detail-button" onClick={() => setTab("cheques")}>Ver cheques en circulación ({pendingChecks.length})</button>
           {pendingChecks.some((entry) => entry.status === "Pendiente de identificación") && " · Incluye registros sin número de cheque"}
         </>}</p>
@@ -480,18 +575,23 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
         {difference.diferencia_inicial?.evidencia_contabilidad && <Evidence evidence={difference.diferencia_inicial.evidencia_contabilidad} onOpenSource={onOpenSource} label="Origen del saldo inicial de Contabilidad" />}
         {difference.conciliacion_anterior?.id && onOpenPrevious && <button type="button" className="quiet-button" onClick={() => { onClose(); onOpenPrevious(String(difference.conciliacion_anterior.id)); }}>Ver conciliación anterior</button>}
       </>}
-      {tab === "movimientos" && (cases.length ? Object.keys(movementGlossary).map((kind) => {
+      {tab === "movimientos" && <>
+        <FindingList result={result} currency={currency} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} onReview={onReviewFinding} />
+        <UnmatchedMovementList result={result} currency={currency} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} />
+        {cases.length ? Object.keys(movementGlossary).map((kind) => {
         const entries = cases.filter((entry) => entry.kind === kind);
         return entries.length > 0 && <details key={kind} className="detail-case-group">
           <summary>{kind} ({entries.length})</summary>
           <DetailCaseList entries={entries} currency={currency} onOpenSource={onOpenSource} />
         </details>;
-      }) : <p className="empty-copy">No hay movimientos evaluables en los documentos reconocidos.</p>)}
+      }) : null}
+      </>}
       {(tab === "depositos" || tab === "cheques") && <>
+        <FindingList result={result} currency={currency} filter={tab} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} onReview={onReviewFinding} />
         {tab === "cheques" && <p className="difference-note">{result.integracion_cheques
           ? "El listado integra los cheques pendientes del mes y del corte anterior. Cada partida incluye su origen. Consultá los cobros en Movimientos."
           : "Los cheques pendientes incluyen el corte histórico reconocido y los candidatos de este período. Consultá los cheques cobrados en Movimientos."}</p>}
-        {reportGroups.map((kind) => {
+        {(tab === "depositos" && result.hallazgos_conciliacion?.length ? [] : reportGroups).map((kind) => {
           const entries = selectedCases.filter((entry) => entry.kind === kind);
           return <section key={kind} className="detail-report-group"><h4>{kind} ({entries.length}){entries.length > 0 && ` · Total listado ${formatReportTotal(reportTotalCents(entries))}`}</h4>
             {entries.length ? <DetailCaseList entries={entries} currency={currency} onOpenSource={onOpenSource} /> : <p className="empty-copy">Sin casos identificados.</p>}
@@ -691,7 +791,7 @@ export default function ReconciliationDashboard({
   result, job, companyName, countryCode, saved = false, onBackToHistory,
   onBackLabel = "Volver al historial",
   onSave, onDiscard, onDownloadExcel, onDownloadPdf, onPrint, onRecalculate, onOpenSource, saving = false,
-  onOpenPreviousReconciliation, canEdit = false, onResolveClosingBalance, onReplaceClosingFile, onConfirmObservation, onReadSourceRow,
+  onOpenPreviousReconciliation, canEdit = false, onResolveClosingBalance, onReplaceClosingFile, onConfirmObservation, onReadSourceRow, onReviewFinding,
 }: Props) {
   const [tab, setTab] = useState<"resumen" | "proceso">("resumen");
   const [detailTab, setDetailTab] = useState<DetailTab | null>(null);
@@ -729,7 +829,7 @@ export default function ReconciliationDashboard({
   const pendingBySide = tab === "proceso"
     ? (["banco", "contabilidad"] as const).map((side) => ({
         side,
-        rows: processPendingRows(proceso, resumen.explicacion_diferencia ?? {}, side),
+        rows: processPendingRows(result, side),
       }))
     : [];
   const period = formatPeriod(contexto.periodo || contexto.periodo_declarado || job?.periodo_sugerido);
@@ -822,15 +922,16 @@ export default function ReconciliationDashboard({
                       <td className="money">{formatMoney(movement.monto, currency)}</td>
                     </>;
                     const emptyCells = <><td>—</td><td>—</td><td>—</td><td>—</td></>;
-                    return <tr key={`${side}-${id}`} className={status === "Cheque cobrado" ? undefined : "exception-row"}>
+                    return <tr key={`${side}-${id}`} className="exception-row">
                       {side === "banco" ? cells : emptyCells}
                       {side === "contabilidad" ? cells : emptyCells}
                       <td>—</td><td><ProcessStatus status={status} /></td>
                     </tr>;
                   }))}
-                  {!matches.length && pendingBySide.every(({ rows }) => rows.length === 0) && <tr><td colSpan={10} className="empty-copy">No hay movimientos evaluables con los documentos reconocidos.</td></tr>}
+                  {!matches.length && !resolvedCases(result, countryCode).length && pendingBySide.every(({ rows }) => rows.length === 0) && <tr><td colSpan={10} className="empty-copy">No hay movimientos evaluables con los documentos reconocidos.</td></tr>}
                 </tbody></table>
               </div>
+              <DetailCaseList entries={resolvedCases(result, countryCode)} currency={currency} onOpenSource={onOpenSource} />
             </div>
           )}
 
@@ -841,7 +942,8 @@ export default function ReconciliationDashboard({
         <ReconciliationDetail
           result={result} currency={currency} countryCode={countryCode}
           context={`${companyName} · ${heading} · ${period}`}
-          initialTab={detailTab} onClose={() => setDetailTab(null)} onPrint={onPrint} onOpenSource={onOpenSource}
+          initialTab={detailTab} onClose={() => setDetailTab(null)} onPrint={onPrint} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow}
+          onReviewFinding={canEdit ? onReviewFinding : undefined}
           onOpenPrevious={onOpenPreviousReconciliation && ((id) =>
             onOpenPreviousReconciliation(id, String(job?.cuenta_id ?? selectedAccount.id ?? "")))}
         />

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import "./DirectReconciliationModule.css";
 import ReconciliationDashboard, { type SourceLocation, type SourceRow } from "./ReconciliationDashboard";
+import { JobDetailCache } from "./jobDetailCache";
 
 type Props = {
   session: Session;
@@ -129,6 +130,11 @@ export default function DirectReconciliationModule(props: Props) {
   const [activeJobAccountId, setActiveJobAccountId] = useState("");
   const [apiError, setApiError] = useState("");
   const [activeResult, setActiveResult] = useState<Record<string, any> | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const detailCache = useRef(new JobDetailCache<Record<string, any>>());
+  const detailController = useRef<AbortController | null>(null);
+  const detailSequence = useRef(0);
+  const pendingDetailKey = useRef("");
   const [dashboardReturnState, setDashboardReturnState] = useState<DashboardReturnState | null>(null);
   const [accounts, setAccounts] = useState<AccountOption[]>([]);
   const [selectedAccount, setSelectedAccount] = useState<AccountOption | null>(null);
@@ -169,6 +175,19 @@ export default function DirectReconciliationModule(props: Props) {
   const storageKey = `contared-direct-${props.session.user.id}-${props.companyId}-${props.countryCode}`;
   const apiBaseUrl = import.meta.env.DEV ? window.location.origin : (import.meta.env.VITE_API_BASE_URL as string | undefined ?? "").replace(/\/$/, "");
   const authHeaders = { Authorization: `Bearer ${props.session.access_token}` };
+  const detailScope = JSON.stringify([apiBaseUrl, props.session.user.id, props.companyId, props.countryCode, props.role]);
+  const currentDetailScope = useRef(detailScope);
+  if (currentDetailScope.current !== detailScope) {
+    currentDetailScope.current = detailScope;
+    detailCache.current.setScope(detailScope);
+  }
+  useEffect(() => {
+    detailSequence.current += 1; detailController.current?.abort(); pendingDetailKey.current = "";
+    detailCache.current.setScope(detailScope);
+    setDetailLoading(false); setActiveResult(null); setActiveJobId(""); setActiveJobAccountId("");
+    setDashboardReturnState(null);
+    return () => { detailSequence.current += 1; detailController.current?.abort(); detailCache.current.clear(); };
+  }, [detailScope, props.mode, props.cuentaId, props.bancoId]);
 
   useEffect(() => {
     if (!apiBaseUrl || props.mode !== "new") return;
@@ -305,14 +324,31 @@ export default function DirectReconciliationModule(props: Props) {
     return payload as Record<string, unknown>;
   }
 
-  async function loadJob(jobId: string, requestedAccountId?: string) {
+  async function loadJob(jobId: string, requestedAccountId?: string, force = false) {
     if (!apiBaseUrl) return;
+    const scope = detailScope;
+    const key = JSON.stringify([jobId, requestedAccountId ?? ""]);
+    if (pendingDetailKey.current === key && !force) return;
+    detailController.current?.abort();
+    const controller = new AbortController(); detailController.current = controller;
+    const sequence = ++detailSequence.current;
+    pendingDetailKey.current = key;
     setApiError("");
+    setDetailLoading(true);
+    const listed = historyJobs.find(item => String(item.id) === jobId);
+    const revision = JSON.stringify([listed?.version ?? "", listed?.actualizado_en ?? ""]);
+    try {
+    let job = force ? undefined : detailCache.current.get(key, revision);
+    if (!job) {
     const params = new URLSearchParams({ empresa_id: props.companyId, pais_codigo: props.countryCode });
     if (requestedAccountId) params.set("cuenta_id", requestedAccountId);
-    const response = await fetch(`${apiBaseUrl}/api/v1/conciliaciones-directas/trabajos/${jobId}/?${params}`, { headers: authHeaders, cache: "no-store" });
+    const response = await fetch(`${apiBaseUrl}/api/v1/conciliaciones-directas/trabajos/${jobId}/?${params}`, { headers: authHeaders, cache: "no-store", signal: controller.signal });
     if (!response.ok) throw new Error(await responseError(response, `No se pudo recuperar el trabajo (HTTP ${response.status}).`));
-    const job = await response.json() as { id: string; cuenta_id?: string; cuenta_seleccionada?: AccountOption; vinculacion_cuenta?: AccountLinkSuggestion | null; resultado?: Record<string, any>; estado: string };
+    job = await response.json() as Record<string, any>;
+    if (controller.signal.aborted || sequence !== detailSequence.current || scope !== currentDetailScope.current) return;
+    detailCache.current.set(key, revision, job);
+    }
+    if (controller.signal.aborted || sequence !== detailSequence.current || scope !== currentDetailScope.current) return;
     setActiveJobId(job.id);
     setReconciliationName((job as { nombre?: string }).nombre ?? "");
     setSourceFilesAvailable((job as { originales_disponibles?: boolean }).originales_disponibles !== false);
@@ -324,6 +360,11 @@ export default function DirectReconciliationModule(props: Props) {
     const savedPeriod = job.resultado?.contexto_resultado?.periodo;
     if (typeof savedPeriod === "string" && /^\d{4}-\d{2}$/.test(savedPeriod)) setSelectedPeriod(savedPeriod);
     setStage(job.estado === "preparado" ? "complete" : job.estado === "requiere_aclaraciones" ? "clarifications" : "idle");
+    } catch (error) {
+      if (!controller.signal.aborted && sequence === detailSequence.current && scope === currentDetailScope.current) throw error;
+    } finally {
+      if (sequence === detailSequence.current) { pendingDetailKey.current = ""; setDetailLoading(false); }
+    }
   }
 
   async function openPreviousReconciliation(jobId: string, accountId: string) {
@@ -346,6 +387,7 @@ export default function DirectReconciliationModule(props: Props) {
   }
 
   function returnFromPreviousReconciliation() {
+    detailSequence.current += 1; detailController.current?.abort(); pendingDetailKey.current = ""; setDetailLoading(false);
     if (dashboardReturnState) {
       setActiveJobId(dashboardReturnState.jobId);
       setActiveJobAccountId(dashboardReturnState.accountId);
@@ -552,6 +594,7 @@ export default function DirectReconciliationModule(props: Props) {
   }
 
   async function saveToHistory() {
+    detailCache.current.clear();
     if (!activeJobId || !apiBaseUrl) return;
     if (savingRef.current) return;
     savingRef.current = true;
@@ -591,6 +634,7 @@ export default function DirectReconciliationModule(props: Props) {
   }
 
   async function recalculateJob(jobId = activeJobId, accountId = activeJobAccountId, replacementFiles?: File[], replacementName?: string) {
+    detailCache.current.clear();
     if (!jobId || !apiBaseUrl) return;
     if (!window.confirm("Se creará una nueva versión. La conciliación guardada se conservará en el historial; guardá la nueva versión al terminar.")) return;
     setApiError("");
@@ -632,6 +676,7 @@ export default function DirectReconciliationModule(props: Props) {
   }
 
   async function resolveClosingBalance(resolution: { tipo: "confirmar" | "manual"; saldo?: string; motivo?: string }) {
+    detailCache.current.clear();
     if (!activeJobId || !apiBaseUrl) return;
     setApiError("");
     try {
@@ -672,7 +717,29 @@ export default function DirectReconciliationModule(props: Props) {
     closureReplaceInput.current?.click();
   }
 
+  async function reviewFinding(review: { hallazgo_id: string; huella: string; resolucion: string; banco_id?: string; motivo: string }) {
+    detailCache.current.clear();
+    if (!activeJobId || !activeJobAccountId || !apiBaseUrl || savingRef.current) throw new Error("Esperá a que termine la operación actual.");
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/v1/conciliaciones-directas/trabajos/${activeJobId}/`, {
+        method: "POST", headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ empresa_id: props.companyId, pais_codigo: props.countryCode,
+          cuenta_id: activeJobAccountId, accion: "resolver_hallazgo", ...review }),
+      });
+      const job = await jsonResponse(response, "No se pudo guardar la revisión.");
+      setActiveResult(job.resultado as Record<string, any>);
+      setHistoryJobs(items => items.map(item => String(item.id) === String(job.id)
+        ? { ...item, estado: job.estado, actualizado_en: job.actualizado_en } : item));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }
+
   async function confirmObservation(index: number, code: string) {
+    detailCache.current.clear();
     if (!activeJobId || !activeJobAccountId || !apiBaseUrl || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
@@ -701,6 +768,7 @@ export default function DirectReconciliationModule(props: Props) {
   }
 
   async function confirmAccountNumberLink() {
+    detailCache.current.clear();
     if (!activeJobId || !activeJobAccountId || !accountLinkSuggestion || !apiBaseUrl) return;
     const confirmed = window.confirm(
       `¿Confirmas vincular la cuenta activa por terminación ${accountLinkSuggestion.terminacion} con el número completo ${accountLinkSuggestion.numero_completo}? No se creará otra cuenta.`
@@ -731,6 +799,7 @@ export default function DirectReconciliationModule(props: Props) {
   }
 
   async function discardOrDeleteJob(jobId = activeJobId, fromHistory = false) {
+    detailCache.current.clear();
     if (!jobId || !apiBaseUrl) return;
     const scopeText = fromHistory
       ? "Este trabajo se eliminará junto con sus archivos exclusivos. No afecta cuentas, bancos ni otros períodos."
@@ -784,8 +853,10 @@ export default function DirectReconciliationModule(props: Props) {
         if (file) void recalculateJob(activeJobId, activeJobAccountId, [file], closureReplacementName.current).catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo reemplazar el archivo."));
         event.currentTarget.value = "";
       }} />
-      {activeResult && !sourceFilesAvailable && <p className="notice warning">Los documentos originales no están disponibles aquí. Podés consultar y descargar el resultado guardado.</p>}
-      {activeResult && <ReconciliationDashboard
+      {detailLoading && <div className="direct-card" role="status" aria-live="polite"><p><span className="history-spinner" aria-hidden="true" /> Abriendo conciliación…</p><div className="history-loading-preview" aria-hidden="true"><div /><div /></div><button type="button" className="quiet-button" onClick={returnFromPreviousReconciliation}>Volver al historial</button></div>}
+      {activeResult && !detailLoading && <div className="history-detail-toolbar"><button type="button" className="quiet-button" disabled={saving} onClick={() => void loadJob(activeJobId, activeJobAccountId, true).catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo actualizar el detalle."))}>Actualizar detalle</button></div>}
+      {activeResult && !detailLoading && !sourceFilesAvailable && <p className="notice warning">Los documentos originales no están disponibles aquí. Podés consultar y descargar el resultado guardado.</p>}
+      {activeResult && !detailLoading && <ReconciliationDashboard
         result={activeResult}
         job={historyJobs.find((item) => String(item.id) === activeJobId)}
         companyName={props.companyName}
@@ -802,12 +873,13 @@ export default function DirectReconciliationModule(props: Props) {
         canEdit={props.role === "administrador" || props.role === "auxiliar"}
         onResolveClosingBalance={resolveClosingBalance}
         onConfirmObservation={confirmObservation}
+        onReviewFinding={reviewFinding}
         onReplaceClosingFile={openClosingFileReplacement}
         onOpenPreviousReconciliation={(jobId, accountId) => void openPreviousReconciliation(jobId, accountId)}
         onOpenSource={(filename) => void downloadSource(filename).catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo abrir el documento de origen."))}
         onReadSourceRow={readSourceRow}
       />}
-      <div className="direct-card history-card" aria-busy={historyLoading || !historyLoaded}>
+      {!activeResult && !detailLoading && <div className="direct-card history-card" aria-busy={historyLoading || !historyLoaded}>
         <div className="history-card-header">
           <h2>Conciliaciones guardadas{historyLoaded && !historyLoading && !historyError ? ` (${historyJobs.length})` : ""}</h2>
           <span className={`history-load-status ${historyError ? "failed" : historyLoading || !historyLoaded ? "loading" : "ready"}`} role="status" aria-live="polite">
@@ -836,7 +908,7 @@ export default function DirectReconciliationModule(props: Props) {
             </span>
           </li>)}
         </ul>}
-      </div>
+      </div>}
     </section>;
   }
 
@@ -946,6 +1018,7 @@ export default function DirectReconciliationModule(props: Props) {
       canEdit={props.role === "administrador" || props.role === "auxiliar"}
       onResolveClosingBalance={resolveClosingBalance}
       onConfirmObservation={confirmObservation}
+      onReviewFinding={reviewFinding}
       onReplaceClosingFile={openClosingFileReplacement}
       onOpenPreviousReconciliation={(jobId, accountId) => void openPreviousReconciliation(jobId, accountId)}
       onOpenSource={(filename) => void downloadSource(filename).catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo abrir el documento de origen."))}
