@@ -11,6 +11,15 @@ backend/private_storage
 backend/test_artifacts
 frontend/node_modules
 frontend/dist
+**/.venv
+**/venv
+**/node_modules
+**/dist
+**/__pycache__
+**/*.py[cod]
+**/*.log
+**/*.sqlite3
+**/*.zip
 **/*.xls
 **/*.xlsx
 **/*.xlsm
@@ -20,3 +29,7 @@ frontend/dist
 docs contared
 __pycache__
 *.py[cod]
+**/test_artifacts
+coverage
+.pytest_cache
+.ruff_cache

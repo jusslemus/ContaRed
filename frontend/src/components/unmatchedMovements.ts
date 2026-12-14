@@ -15,6 +15,7 @@ export function unmatchedMovements(result: Data): Record<"banco" | "contabilidad
   const summary = result.resumen ?? {};
   const difference = summary.explicacion_diferencia ?? {};
   const paidIds = new Set<string>();
+  const reviewedIds = new Set<string>(result.movimientos_revisados_ids ?? []);
   for (const cut of result.cheques ?? []) for (const record of cut.registros ?? []) {
     for (const payment of record.cobro_identificado ?? []) if (payment.movimiento_id != null) paidIds.add(String(payment.movimiento_id));
   }
@@ -28,6 +29,23 @@ export function unmatchedMovements(result: Data): Record<"banco" | "contabilidad
   for (const side of ["banco", "contabilidad"] as const) {
     const prefix = side === "banco" ? "bank" : "books";
     const confirmedSources = new Set<string>();
+    const resolvedIds = new Set<string>();
+    const resolveRow = (item: Data) => {
+      const movement = item.movimiento ?? item;
+      const id = item.id ?? item.movimiento_id;
+      if (id != null) resolvedIds.add(String(id));
+      const key = sourceKey(movement, { ...(movement.datos_originales ?? {}), ...(item.evidencia ?? {}) });
+      if (key) confirmedSources.add(key);
+    };
+    for (const group of process.anulaciones_identificadas?.[side] ?? []) {
+      if (Number(group.neto) === 0) (group.movimientos ?? []).forEach(resolveRow);
+    }
+    for (const group of process.agrupaciones_confirmadas ?? []) {
+      if (!group.verificado) continue;
+      (group[side] ?? []).forEach((movement: Data, index: number) => resolveRow({
+        movimiento: movement, id: group[`${side}_ids`]?.[index],
+      }));
+    }
     for (const match of process.coincidencias_confirmadas ?? []) {
       const movement = match[side] ?? {};
       const evidence = { ...(movement.datos_originales ?? {}), ...(match[`evidencia_${side}`] ?? {}) };
@@ -41,6 +59,8 @@ export function unmatchedMovements(result: Data): Record<"banco" | "contabilidad
       const evidence = { ...(movement.datos_originales ?? {}), ...(item.evidencia ?? {}) };
       const source = sourceKey(movement, evidence);
       const suppliedId = item.movimiento_id ?? item.id ?? (item.indice != null ? `${prefix}:${item.indice}` : null);
+      if (suppliedId != null && reviewedIds.has(String(suppliedId))) return;
+      if (suppliedId != null && resolvedIds.has(String(suppliedId))) return;
       if (source && confirmedSources.has(source)) return;
       if (side === "banco" && suppliedId != null && paidIds.has(String(suppliedId))) return;
       const id = source && sourceIds.has(source) ? sourceIds.get(source)! : String(suppliedId ?? source ?? fallback);
@@ -63,6 +83,12 @@ export function unmatchedMovements(result: Data): Record<"banco" | "contabilidad
     }
     for (const candidate of difference.candidatos ?? []) {
       (candidate[side] ?? []).forEach((item: Data, i: number) => add(item, true, `candidate:${side}:${rows.size}:${i}`, candidate.explicacion ?? candidate.criterio));
+    }
+    for (const finding of result.hallazgos_conciliacion ?? []) {
+      if (finding.estado !== "por_revisar") continue;
+      for (const item of finding.filas ?? []) {
+        if (item.lado === (side === "banco" ? "Banco" : "Contabilidad")) add(item, true, `finding:${side}:${rows.size}`, finding.explicacion);
+      }
     }
     output[side] = [...rows.values()];
   }

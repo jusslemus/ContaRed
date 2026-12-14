@@ -373,3 +373,13 @@
 .unmatched-note { display: block; max-width: 250px; margin-top: 6px; color: #667085; line-height: 1.4; }
 .unmatched-table .observation-source-row { margin-top: 8px; min-width: 180px; }
 @media (max-width: 650px) { .unmatched-section { padding: 12px; } }
+.reconciliation-findings { margin: 20px 0; }
+.reconciliation-finding { margin: 12px 0; padding: 16px; border: 1px solid #dce1e8; border-radius: 10px; background: #fff; }
+.reconciliation-finding > summary { display: flex; justify-content: space-between; gap: 16px; cursor: pointer; color: #7f1d1d; font-weight: 700; }
+.reconciliation-finding > summary span { font-size: .85rem; white-space: nowrap; }
+.finding-review-form { display: grid; gap: 12px; max-width: 680px; margin-top: 16px; }
+.finding-review-form label { display: grid; gap: 6px; }
+.finding-review-form textarea { min-height: 76px; resize: vertical; }
+.finding-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+.finding-preview-toggle { display: flex; align-items: center; gap: 10px; padding: 12px 0; font-weight: 600; }
+.finding-preview-toggle input { width: auto; }

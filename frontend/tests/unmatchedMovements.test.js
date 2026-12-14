@@ -11,6 +11,58 @@ function row(id, side, line, amount = '-10.00', description = 'Movimiento de pru
 function base(bank = [], books = []) {
   return { proceso_conciliacion: { movimientos_sin_contraparte: { banco: bank, contabilidad: books } }, resumen: { explicacion_diferencia: {} } };
 }
+
+test('resolved annulments and exact groups cannot reappear through stale findings', () => {
+  const original = row('books:0', 'books', 3, '180.80');
+  const cancel = row('books:1', 'books', 4, '-180.80');
+  const bank = [row('bank:0', 'bank', 35, '-12.50'), row('bank:1', 'bank', 36, '-1.63')];
+  const commission = row('books:2', 'books', 29, '-14.13');
+  const pending = row('books:3', 'books', 50, '-14.13');
+  const result = base(bank, [original, cancel, commission, pending]);
+  result.proceso_conciliacion.anulaciones_identificadas = { contabilidad: [{ neto: '0.00', movimientos: [original, cancel] }] };
+  result.proceso_conciliacion.agrupaciones_confirmadas = [{ verificado: true,
+    banco_ids: bank.map(r => r.movimiento_id), banco: bank.map(r => r.movimiento),
+    contabilidad_ids: ['books:2'], contabilidad: [commission.movimiento] }];
+  result.hallazgos_conciliacion = [{ estado: 'por_revisar', filas: [
+    { ...original, id: 'books:0', lado: 'Contabilidad' }, { ...commission, id: 'books:2', lado: 'Contabilidad' },
+  ] }];
+  const actual = unmatchedMovements(result);
+  assert.deepEqual(actual.banco, []);
+  assert.deepEqual(actual.contabilidad.map(r => r.id), ['books:3']);
+});
+
+test('unverified groups keep all movements pending', () => {
+  const bank = row('bank:0', 'bank', 35);
+  const book = row('books:0', 'books', 29);
+  const result = base([bank], [book]);
+  result.proceso_conciliacion.agrupaciones_confirmadas = [{ verificado: false,
+    banco_ids: ['bank:0'], banco: [bank.movimiento], contabilidad_ids: ['books:0'], contabilidad: [book.movimiento] }];
+  assert.equal(unmatchedMovements(result).banco.length, 1);
+  assert.equal(unmatchedMovements(result).contabilidad.length, 1);
+});
+
+test('reviewed movements are not reintroduced by stale proposals', () => {
+  const bank = row('bank:0', 'bank', 3);
+  const book = row('books:0', 'books', 5);
+  const result = base([bank], [book]);
+  result.movimientos_revisados_ids = ['bank:0', 'books:0'];
+  result.resumen.explicacion_diferencia.candidatos = [{ banco: [bank], contabilidad: [book] }];
+  assert.deepEqual(unmatchedMovements(result), { banco: [], contabilidad: [] });
+});
+
+test('new findings mark both sides for review without hiding the original row', () => {
+  const bank = row('bank:0', 'bank', 3);
+  const book = row('books:0', 'books', 5);
+  const result = base([bank], [book]);
+  result.hallazgos_conciliacion = [{ estado: 'por_revisar', explicacion: 'Número distinto', filas: [
+    { id: bank.movimiento_id, lado: 'Banco', movimiento: bank.movimiento, evidencia: bank.evidencia },
+    { id: book.movimiento_id, lado: 'Contabilidad', movimiento: book.movimiento, evidencia: book.evidencia },
+  ] }];
+  const actual = unmatchedMovements(result);
+  assert.equal(actual.banco.length, 1); assert.equal(actual.contabilidad.length, 1);
+  assert.equal(actual.banco[0].status, 'Por confirmar');
+  assert.equal(actual.contabilidad[0].status, 'Por confirmar');
+});
 test('Cuscatlan-style unpaired bank cheque and suggested grouping remain visible once', () => {
   const bankCheque = row('bank:18', 'bank', 19, '-15.00', 'PAGO DE CHEQUE POR CAMARA');
   const bankCredit = row('bank:24', 'bank', 25, '20.00');
