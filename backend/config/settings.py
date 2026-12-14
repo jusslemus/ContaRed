@@ -18,6 +18,9 @@ ALLOWED_HOSTS = [
     if host.strip()
 ]
 
+if os.getenv("RENDER_EXTERNAL_HOSTNAME"):
+    ALLOWED_HOSTS.append(os.environ["RENDER_EXTERNAL_HOSTNAME"])
+
 INSTALLED_APPS = [
     "corsheaders",
     "rest_framework",
@@ -79,6 +82,9 @@ DIRECT_RECONCILIATION_STORAGE_DIR = Path(
         str(BASE_DIR / "private_storage" / "direct_reconciliation"),
     )
 )
+
+DIRECT_JOB_STORAGE = os.getenv("DIRECT_JOB_STORAGE", "local")
+DIRECT_JOB_STORAGE_BUCKET = os.getenv("DIRECT_JOB_STORAGE_BUCKET", "contared-documentos")
 
 MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
 MINIMAX_MODEL = os.getenv("MINIMAX_MODEL", "MiniMax-M3.1-Flash")

@@ -61,8 +61,19 @@ def _json_default(value):
 def _write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+    previous = path.read_bytes() if path.exists() else None
     temporary.write_text(json.dumps(value, ensure_ascii=False, default=_json_default), encoding="utf-8")
     temporary.replace(path)
+    from contared_api.job_storage import persist_for_file
+    try:
+        persist_for_file(path)
+    except Exception:
+        if previous is None:
+            path.unlink(missing_ok=True)
+        else:
+            temporary.write_bytes(previous)
+            temporary.replace(path)
+        raise
 
 
 def _read_json(path):
@@ -91,7 +102,7 @@ def _scope_jobs_path(scope):
     return _storage_root() / scope["country_code"] / scope["company_id"]
 
 
-def _job_path(scope, job_id):
+def _job_path(scope, job_id, *, restore_remote=True):
     root = _scope_jobs_path(scope)
     for metadata in root.glob(f"*/{job_id}/metadata.json"):
         try:
@@ -103,7 +114,11 @@ def _job_path(scope, job_id):
             and job.get("pais_codigo") == scope["country_code"]
         ):
             return metadata.parent
-    return _safe_scope_path(scope) / str(job_id)
+    destination = _safe_scope_path(scope) / str(job_id)
+    from contared_api.job_storage import restore
+    if restore_remote:
+        restore(scope, job_id, destination)
+    return destination
 
 
 def _parse_decimal(value):
@@ -2558,7 +2573,7 @@ class DirectReconciliationListCreateView(APIView):
             database_jobs = _database_saved_jobs(scope, account_id=cuenta_id, bank_id=banco_id, **({"summary_only": True} if compact else {}))
             for saved_job in database_jobs:
                 if str(saved_job["id"]) not in local_ids:
-                    jobs.append(_job_response(_job_path(scope, saved_job["id"]), saved_job, summary_only=compact))
+                    jobs.append(_job_response(_job_path(scope, saved_job["id"], restore_remote=False), saved_job, summary_only=compact))
         jobs.sort(key=lambda item: str(item.get("finalizado_en") or item.get("creado_en") or ""), reverse=True)
         return Response({"trabajos": jobs})
 
@@ -3165,6 +3180,8 @@ class DirectReconciliationDetailView(APIView):
             with transaction.atomic():
                 with connection.cursor() as cursor:
                     cursor.execute("DELETE FROM contared.trabajos_conciliacion_directa WHERE id::text=%s AND empresa_id::text=%s AND pais_codigo=%s", [str(job_id), str(scope["company_id"]), scope["country_code"]])
+                from contared_api.job_storage import remove
+                remove(job_dir)
                 shutil.rmtree(job_dir)
         except DatabaseError as exc:
             raise DatabaseUnavailable() from exc
