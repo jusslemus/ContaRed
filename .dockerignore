@@ -1,0 +1,22 @@
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+**/.git
+**/.git/**
+backend/.venv
+backend/private_storage
+backend/test_artifacts
+frontend/node_modules
+frontend/dist
+**/*.xls
+**/*.xlsx
+**/*.xlsm
+**/*.csv
+**/storage
+**/private_storage
+docs contared
+__pycache__
+*.py[cod]

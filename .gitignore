@@ -16,3 +16,6 @@ coverage/
 *.log
 .DS_Store
 Thumbs.db
+
+# Documentos financieros y materiales privados de trabajo.
+docs contared/

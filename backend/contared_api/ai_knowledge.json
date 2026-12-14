@@ -1,0 +1,338 @@
+{
+  "version": 1,
+  "fuentes": [
+    {
+      "nombre": "PROMT ESTANDAR (1).docx",
+      "sha256": "fe4c58c20a21abe893b6954fb5a37f32c22b1a1ec5eb7a26b12a832e1bc975f4"
+    },
+    {
+      "nombre": "Base de conociemientos.xlsx",
+      "sha256": "8621f76117c0d2c0f542e4ec54e5b0ddfa3ce82f1c8c748b4640be10644152c8"
+    }
+  ],
+  "prompt_referencia": "Actúa como un analista de datos contables, y actúa acorde a los siguientes parámetros realiza una conciliación bancaria con los archivos que se te serán adjuntos y siguiendo el formato de la base de conocimientos proporcionada. Como parte principal tienes que tomar en cuanta que los datos dentro el estado de cuanta bancario los parámetros para poder conciliar son varios y no solo el monto de la transferencia.\nDebes de tomar en cuanta \nNumero de referencia en caso de que haya un solo registro en el banco pero en libros se haya dividido en 2 por procesos netamente contables o viceversa y al sumar esas 2 partes nos de el total registrado en la otra base de datos.\nFecha es importante debido a que en ocasiones puede estar mal registrado el numero de referencia en el sistema pero el monto y la fecha coinciden, por lo que se asume que corresponden al mismo registro.\nEl Monto, es lo principal, pero siempre tomando en cuenta la referencia y la fecha ya que en ocasiones pueden haber montos similares pero que corresponden a diferentes registros.\nTambién se debe tomar en cuenta que en algunas ocasiones hay cheques rechazados por lo que apareceré crédito y débito  en la base de datos del banco por el mismo monto y solamente un movimiento en el sistema. De la misma manera en algunas ocasiones por errores  aparecerá un movimiento anulad en el sistema por lo que ahí puede aparecer 2 veces el movimiento y  en banco ninguna.\nComo dato extra em muestro sistema los débitos (salida de dinero) aparecerán en negativo y los créditos (Ingresos) aparecerán en positivo, mientras que en el banco aparecerán ambos en positivo solamente que separados por columnas los débitos identificados como debe y los créditos identificados como haber.\nA la hora de elaborarlo y encontrar diferencias hay que saber identificar:\nSi quedan débitos em la base de datos del sistema pero no en el banco son cheques en circulación, siempre y cuando tampoco coincida la referencia ni la fecha con algún registro en la base de datos del banco. Si estas diferencias de débitos están en la base del banco son cheques cobrados del mes anterior, no diferencias y se identifican porque en la columna llamada TT dirá CQ que significa cheque cobrado. Para conciliar tu decides si pasa a positivos los débitos del sistema o a negativos los del banco y tu decides como estandarizarlos para que salga bien.\nUna vez sabiendo todo esto quiero que me presentes un informe, donde en la primera hoja este e cuadro genera de conciliación así como identificación de diferencias según los parámetros explicados anteriormente, en la segunda hoja un resumen de depósitos mal operados en caso de no haber dejar en blanco la tabla, en la tercera hoja un resumen de los cheques en circulación, integrando los identificados este mes, más los que ya teníamos de meses anteriores. Cada uno de estos resúmenes con encabezados donde quepa la fecha el numero de referencia la descripción y el monto.\nPor ultimo en la hoja 4 el resumen de conciliación donde inicia con los saldos finales del estado de cuenta bancario y la base de datos del sistema luego de la resta de depósitos en circulación a la columna del banco, un subtotal, suma de cheques en circulación a la base del sistema depósitos mal operados, este también con encabezados donde identifique el mes de la conciliación, la empresa en este caso Red Intelfon y abajo 2 apartados para agregar firmas del auxiliar de contabilidad y el contador general.\nEn la base de conocimiento te subiré un archivo de como lo realizo a mano y a base de esto quiero el nuevo reporte el cual lo harás con los archivos que te subiré que son el estado de cuenta y el registro de sistema del mes y el compendio de cheques en circulación que ya traemos para que puedas  identificar los cobrados el mes anterior y los que quedaran en circulación para poder integrarlos",
+  "estructura_ejemplo": [
+    {
+      "hoja": "DATA JULIO",
+      "estructura": [
+        {
+          "celda": "A1",
+          "contenido": "Fecha de contabilización"
+        },
+        {
+          "celda": "B1",
+          "contenido": "Nº trans."
+        },
+        {
+          "celda": "C1",
+          "contenido": "Origen"
+        },
+        {
+          "celda": "D1",
+          "contenido": "Número de origen"
+        },
+        {
+          "celda": "E1",
+          "contenido": "Referencia 2"
+        },
+        {
+          "celda": "F1",
+          "contenido": "Referencia 3"
+        },
+        {
+          "celda": "G1",
+          "contenido": "Cuenta de contrapartida"
+        },
+        {
+          "celda": "H1",
+          "contenido": "Info.detallada"
+        },
+        {
+          "celda": "I1",
+          "contenido": "C/D (ML)"
+        },
+        {
+          "celda": "J1",
+          "contenido": "Saldo acumulado (ML)"
+        },
+        {
+          "celda": "L1",
+          "contenido": "Fecha"
+        },
+        {
+          "celda": "M1",
+          "contenido": "TT"
+        },
+        {
+          "celda": "N1",
+          "contenido": "Descripci髇"
+        },
+        {
+          "celda": "O1",
+          "contenido": "No. Doc"
+        },
+        {
+          "celda": "P1",
+          "contenido": "Debe (GTQ)"
+        },
+        {
+          "celda": "Q1",
+          "contenido": "Haber (GTQ)"
+        },
+        {
+          "celda": "R1",
+          "contenido": "Saldo (GTQ)"
+        },
+        {
+          "celda": "S1",
+          "contenido": "CUADRADO "
+        },
+        {
+          "celda": "A278",
+          "contenido": "CHEQUES EN CIRCULACIÓN "
+        },
+        {
+          "celda": "L278",
+          "contenido": "CHEQUES ANTERIORES COBRADOS EN JULIO "
+        },
+        {
+          "celda": "A286",
+          "contenido": "PAGOS DUPLICADOS "
+        },
+        {
+          "celda": "M287",
+          "contenido": "CUADRES DE DIFERENTES MONTOS "
+        }
+      ]
+    },
+    {
+      "hoja": "DEPÓSITOS EN CIRCULACIÓJN",
+      "estructura": [
+        {
+          "celda": "A2",
+          "contenido": "INTEGRACION DEPOSITOS POR CONCILIAR CONTABILIDAD AL 31/07/2026"
+        },
+        {
+          "celda": "A3",
+          "contenido": "CONCILIACION BANCARIA BANCO INDUSTRIAL, S.A."
+        }
+      ]
+    },
+    {
+      "hoja": "CHEQUES EN CIRCULACIÓN",
+      "estructura": [
+        {
+          "celda": "A3",
+          "contenido": "CHEQUES EN CIRCULACION"
+        },
+        {
+          "celda": "A5",
+          "contenido": "Fecha"
+        },
+        {
+          "celda": "B5",
+          "contenido": "Descripción"
+        },
+        {
+          "celda": "C5",
+          "contenido": "No. Doc."
+        },
+        {
+          "celda": "D5",
+          "contenido": "Monto"
+        },
+        {
+          "celda": "B16",
+          "contenido": "TTAL CHEQUES EN CORCULACION "
+        },
+        {
+          "celda": "D16",
+          "contenido": "=SUM(D6:D15)"
+        }
+      ]
+    },
+    {
+      "hoja": "COLCILIACIÓN JULIO",
+      "estructura": [
+        {
+          "celda": "C9",
+          "contenido": "Concepto"
+        },
+        {
+          "celda": "D9",
+          "contenido": "CONTA"
+        },
+        {
+          "celda": "E9",
+          "contenido": "BANCO"
+        },
+        {
+          "celda": "C10",
+          "contenido": "Saldos Finales"
+        },
+        {
+          "celda": "B12",
+          "contenido": "(-)"
+        },
+        {
+          "celda": "C12",
+          "contenido": "Depositos en Circulacion"
+        },
+        {
+          "celda": "B13",
+          "contenido": "(-)"
+        },
+        {
+          "celda": "C13",
+          "contenido": "Depositos en Circulacion"
+        },
+        {
+          "celda": "C14",
+          "contenido": "Sub Total"
+        },
+        {
+          "celda": "D14",
+          "contenido": "=+D10"
+        },
+        {
+          "celda": "E14",
+          "contenido": "=+E10+E12"
+        },
+        {
+          "celda": "B15",
+          "contenido": "(+)"
+        },
+        {
+          "celda": "C15",
+          "contenido": "Che Circulacion"
+        },
+        {
+          "celda": "B16",
+          "contenido": "(-)"
+        },
+        {
+          "celda": "C16",
+          "contenido": "Deposito mal operado"
+        },
+        {
+          "celda": "B17",
+          "contenido": "(+)"
+        },
+        {
+          "celda": "C17",
+          "contenido": "Deposito mal operado"
+        },
+        {
+          "celda": "B18",
+          "contenido": "(-)"
+        },
+        {
+          "celda": "C18",
+          "contenido": "Cheque operado  x error"
+        },
+        {
+          "celda": "C19",
+          "contenido": "Sumas Iguales"
+        },
+        {
+          "celda": "D19",
+          "contenido": "=SUM(D14:D18)"
+        },
+        {
+          "celda": "E19",
+          "contenido": "=+E14+E16+E17"
+        },
+        {
+          "celda": "F19",
+          "contenido": "=+E19-D19"
+        }
+      ]
+    }
+  ],
+  "reglas": [
+    {
+      "id": "K1",
+      "titulo": "Cruces",
+      "regla": "Comparar importe, referencia y fecha. No conciliar solo por monto. Fecha e importe con referencia distinta solo sugieren revisión, no autorización automática.",
+      "archivo": "PROMT ESTANDAR (1).docx",
+      "ubicacion": "párrafos 1–5"
+    },
+    {
+      "id": "K2",
+      "titulo": "Movimientos divididos",
+      "regla": "Una referencia puede agrupar un registro frente a varios; verificar la suma exacta, cuenta, fechas y evidencia. No reutilizar movimientos ni confirmar agrupaciones ambiguas.",
+      "archivo": "PROMT ESTANDAR (1).docx",
+      "ubicacion": "párrafo 3; Base de conociemientos.xlsx, DATA JULIO!M287:Q293"
+    },
+    {
+      "id": "K3",
+      "titulo": "Anulaciones y rechazos",
+      "regla": "Verificar cargo y abono por el mismo monto, referencia y cuenta antes de explicar una compensación. No presumir anulación por monto, antigüedad o descripción aislada.",
+      "archivo": "PROMT ESTANDAR (1).docx",
+      "ubicacion": "párrafo 6"
+    },
+    {
+      "id": "K4",
+      "titulo": "Signos",
+      "regla": "En el sistema las salidas suelen ser negativas y los ingresos positivos. El ejemplo bancario separa Debe y Haber. Verificar el perfil real y las columnas del banco; no invertir signos de otras cuentas o países por analogía.",
+      "archivo": "PROMT ESTANDAR (1).docx",
+      "ubicacion": "párrafo 7; Base de conociemientos.xlsx, DATA JULIO!I1:U1"
+    },
+    {
+      "id": "K5",
+      "titulo": "Cheques cobrados",
+      "regla": "TT=CQ identifica cobros en el ejemplo de Guatemala; en El Salvador verificar los códigos del banco y la descripción. Un cobro bancario no es un cheque en circulación. Identificarlo internamente para explicar, sin incluirlo en listados de pendientes.",
+      "archivo": "PROMT ESTANDAR (1).docx",
+      "ubicacion": "párrafo 9; Base de conociemientos.xlsx, DATA JULIO!L278:Q283"
+    },
+    {
+      "id": "K6",
+      "titulo": "Cheques en circulación",
+      "regla": "Integrar emisiones respaldadas en Contabilidad sin cobro identificado y pendientes históricos. Omitir cobros y anulaciones respaldadas. No clasificar todo débito contable como cheque: excluir transferencias, comisiones y otros conceptos sin evidencia de emisión.",
+      "archivo": "PROMT ESTANDAR (1).docx",
+      "ubicacion": "párrafos 9–12; Base de conociemientos.xlsx, CHEQUES EN CIRCULACIÓN!A5:D16"
+    },
+    {
+      "id": "K7",
+      "titulo": "Documentos y referencias",
+      "regla": "Referencias diferentes identifican movimientos distintos aunque tengan igual monto. Una referencia ausente o cero requiere respaldo adicional; no inventar número ni asumir equivalencia.",
+      "archivo": "Base de conociemientos.xlsx",
+      "ubicacion": "DATA JULIO!E279 frente a CHEQUES EN CIRCULACIÓN!C9; corrección expresa del usuario: cheques distintos"
+    },
+    {
+      "id": "K8",
+      "titulo": "Depósitos",
+      "regla": "Separar depósitos solo en banco, solo en libros y diferencias de importe. Explicar cada ajuste por el lado respaldado. Si no hay casos, dejar la integración vacía; no rellenar con datos supuestos.",
+      "archivo": "PROMT ESTANDAR (1).docx",
+      "ubicacion": "párrafos 10–11; Base de conociemientos.xlsx, DEPÓSITOS EN CIRCULACIÓJN!A2:A3"
+    },
+    {
+      "id": "K9",
+      "titulo": "Resumen y totales",
+      "regla": "Partir de saldos finales originales. Exponer depósitos, subtotal, cheques pendientes y diferencias verificadas. La suma debe explicar la diferencia original; si falta respaldo, mantener la diferencia pendiente, sin crear ajustes para forzar cero.",
+      "archivo": "Base de conociemientos.xlsx",
+      "ubicacion": "COLCILIACIÓN JULIO!C9:F19"
+    },
+    {
+      "id": "K10",
+      "titulo": "Formato de informe",
+      "regla": "El ejemplo separa cuadro general, integración de depósitos, cheques e informe con identificación del período y firmas. En el PDF de ContaRed la primera página queda solo para el resumen general; anexos desde la segunda. Este chat no modifica reportes ni genera asientos.",
+      "archivo": "PROMT ESTANDAR (1).docx",
+      "ubicacion": "párrafos 10–12; instrucción posterior del usuario sobre primera página"
+    },
+    {
+      "id": "K11",
+      "titulo": "Ámbito y evidencia",
+      "regla": "Analizar únicamente la cuenta, empresa, país y período del trabajo abierto. Las transferencias entre cuentas no autorizan mezclar sus saldos. Indicar documento, hoja y fila; pedir el documento correcto si falta.",
+      "archivo": "PROMT ESTANDAR (1).docx",
+      "ubicacion": "instrucciones de conciliación de los archivos adjuntos; reglas vigentes de ContaRed"
+    },
+    {
+      "id": "K12",
+      "titulo": "Ejemplo de julio",
+      "regla": "La base de conocimientos es un ejemplo manual de julio de 2026. Sus importes, personas y cuentas NO son saldos de la conciliación actual. Nunca trasladar datos del ejemplo a un trabajo nuevo.",
+      "archivo": "Base de conociemientos.xlsx",
+      "ubicacion": "DATA JULIO; COLCILIACIÓN JULIO!C7:F19"
+    }
+  ]
+}

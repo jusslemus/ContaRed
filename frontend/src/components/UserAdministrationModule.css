@@ -59,3 +59,15 @@
   .user-admin-access { align-items: flex-start; flex-direction: column; }
   .user-admin-modal { padding: 16px; }
 }
+
+.user-admin-list-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+.user-admin-load-state { display: inline-flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 999px; font-size: 13px; font-weight: 700; }
+.user-admin-load-state.loading { background: #fff4db; color: #81570c; }
+.user-admin-load-state.ready { background: #e8f5ec; color: #17643a; }
+.user-admin-load-state.failed { background: #fff0f0; color: #a31920; }
+.user-admin-spinner { width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: user-admin-spin .8s linear infinite; }
+@keyframes user-admin-spin { to { transform: rotate(360deg); } }
+.user-admin-skeleton td { height: 90px; vertical-align: middle; }
+.user-admin-skeleton span { display: block; height: 16px; border-radius: 5px; background: linear-gradient(100deg, #edf0f3 30%, #fafbfc 48%, #edf0f3 66%); background-size: 200% 100%; animation: user-admin-shimmer 1.6s ease-in-out infinite; }
+@keyframes user-admin-shimmer { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .user-admin-spinner, .user-admin-skeleton span { animation: none; } }

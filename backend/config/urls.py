@@ -54,6 +54,8 @@ from contared_api.conciliaciones import (
     UnboundReconciliationPreviewInspectView,
     UnboundReconciliationPreviewValidateView,
 )
+from contared_api.ai_assistance import ReconciliationAssistanceView
+from contared_api.ai_changes import AiChangePreviewView, AiChangeConfirmView
 from contared_api.views import ApiStatusView, SessionView
 from contared_api.user_administration import PasswordSetupView
 from contared_api.reconciliation_summary import ReconciliationSummaryView
@@ -74,6 +76,9 @@ from contared_api.direct_reconciliation import (
 )
 
 urlpatterns = [
+    path("api/v1/conciliaciones-directas/trabajos/<uuid:job_id>/ayuda-ia/propuestas/<uuid:proposal_id>/previsualizar/", AiChangePreviewView.as_view(), name="api-ai-change-preview"),
+    path("api/v1/conciliaciones-directas/trabajos/<uuid:job_id>/ayuda-ia/propuestas/<uuid:proposal_id>/confirmar/", AiChangeConfirmView.as_view(), name="api-ai-change-confirm"),
+    path("api/v1/conciliaciones-directas/trabajos/<uuid:job_id>/ayuda-ia/", ReconciliationAssistanceView.as_view(), name="api-reconciliation-ai-help"),
     path("api/v1/status/", ApiStatusView.as_view(), name="api-status"),
     path("api/v1/session/", SessionView.as_view(), name="api-session"),
     path("api/v1/session/password/", PasswordSetupView.as_view(), name="api-session-password"),

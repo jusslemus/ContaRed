@@ -290,7 +290,7 @@ class DirectReconciliationCreateEndpointTests(SimpleTestCase):
         cursor.fetchone.return_value = self.account_row
         cursor.fetchall.return_value = [self.account_row]
         mock_connection.cursor.return_value.__enter__.return_value = cursor
-        source = Path(__file__).resolve().parents[2] / "docs contared" / "GT" / "octubre"
+        source = Path(__file__).resolve().parents[2] / "docs contared" / "GT" / "INDUSTRIAL" / "octubre"
         def analyze(paths):
             uploads = [
                 SimpleUploadedFile(path.name, path.read_bytes(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -314,9 +314,9 @@ class DirectReconciliationCreateEndpointTests(SimpleTestCase):
         self.assertEqual(len(response.data["resultado"]["cheques"][0]["registros"]), 6)
         self.assertEqual(
             response.data["resultado"]["resumen"]["diferencia_residual_pendiente"],
-            "8166.39",
+            "0.00",
         )
-        old_cheques = Path(__file__).resolve().parents[2] / "docs contared" / "GT" / "septiembre" / "Cheques en circulación.xlsx"
+        old_cheques = Path(__file__).resolve().parents[2] / "docs contared" / "GT" / "INDUSTRIAL" / "Cheques en circulación.xlsx"
         previous_format_response = analyze([
             *[path for path in source.glob("*.xlsx") if "cheque" not in path.name.casefold()],
             old_cheques,
@@ -492,7 +492,7 @@ class DirectGuatemalaReconciliationTests(SimpleTestCase):
         self.job = self.root / "job"
         originals = self.job / "originales"
         originals.mkdir(parents=True)
-        source = Path(__file__).resolve().parents[2] / "docs contared" / "GT" / "septiembre"
+        source = Path(__file__).resolve().parents[2] / "docs contared" / "GT" / "INDUSTRIAL"
         names = [
             next(source.glob("Estado de cuenta Banco Septiembre.xlsx")).name,
             next(source.glob("Saldo de cuenta - 1101030103*.xlsx")).name,
@@ -509,7 +509,7 @@ class DirectGuatemalaReconciliationTests(SimpleTestCase):
             path.unlink()
 
     def test_confirmed_catalog_currencies_do_not_infer_from_alias(self):
-        for account in ("0040040592", "0040040584", "090003566", "901020461", "3445256003"):
+        for account in ("0040040592", "0040040584", "09900003566", "901020461", "3445256003"):
             bank, alias, currency = CUENTAS_GT_CONFIRMADAS[account]
             self.assertEqual(currency, "GTQ")
             self.assertTrue(bank and alias)
@@ -554,9 +554,9 @@ class DirectGuatemalaReconciliationTests(SimpleTestCase):
             for item in result["depositos"]["salidas_pendientes"]
         ))
 
-    def test_october_biq_imports_september_cheques_and_applies_unique_cq_charges_once(self):
+    def test_october_biq_lists_historical_cheques_without_applying_cleared_checks(self):
         self._clear_originals()
-        source = Path(__file__).resolve().parents[2] / "docs contared" / "GT" / "octubre"
+        source = Path(__file__).resolve().parents[2] / "docs contared" / "GT" / "INDUSTRIAL" / "octubre"
         for path in source.glob("*.xlsx"):
             shutil.copy2(path, self.job / "originales" / path.name)
         self.assertEqual(len(list((self.job / "originales").iterdir())), 3)
@@ -586,12 +586,36 @@ class DirectGuatemalaReconciliationTests(SimpleTestCase):
         self.assertEqual(by_number["0"]["estado_al_corte"], "pendiente_identificacion")
         self.assertEqual(sum(record["numero_cero"] for record in cut["registros"]), 2)
 
+        # A saved October result from the previous calculation only applied cleared cheques.
+        del result["integracion_cheques"]
+        summary = result["resumen"]
+        summary["partidas_conciliatorias"] = [
+            item for item in summary["partidas_conciliatorias"] if item["tipo"] == "cheque_historico_cobrado"
+        ]
+        summary["explicacion_diferencia"]["residual"]["partidas_aplicadas"] = summary["partidas_conciliatorias"]
+        summary["diferencia_residual_pendiente"] = "8166.39"
+        job = {
+            "id": str(uuid4()), "estado": "preparado", "progreso": [], "pais_codigo": "GT",
+            "archivos": [], "creado_en": "", "actualizado_en": "", "resultado": result,
+        }
+        result = _job_response(self.job, job)["resultado"]
         explanation = result["resumen"]["explicacion_diferencia"]
         applied = explanation["residual"]["partidas_aplicadas"]
-        self.assertEqual(len(applied), 4)
-        self.assertTrue(all(item["afecta_residual"] for item in applied))
-        self.assertEqual(result["resumen"]["diferencia_residual_pendiente"], "8166.39")
-        identified_ids = [item["id"] for item in applied]
+        self.assertEqual(len(applied), 8)
+        self.assertEqual({item["tipo"] for item in applied}, {"cheque_en_circulacion"})
+        self.assertEqual({item["lado"] for item in applied}, {"Contabilidad"})
+        self.assertEqual(sum(Decimal(item["importe_con_signo"]) for item in applied), Decimal("19198.97"))
+        integration = result["integracion_cheques"]
+        self.assertEqual({item["numero"] for item in integration}, {None, "13741", "13742", "13748", "13750", "13753"})
+        self.assertEqual(len([item for item in integration if item["numero"] is None]), 3)
+        reissued = next(item for item in integration if item["referencia"] == "8072")
+        self.assertEqual([row["evidencia"]["fila"] for row in reissued["filas"]], [99, 4, 71])
+        identified = [item for item in explanation["partidas_explicativas"] if item["tipo"] == "cheque_historico_cobrado"]
+        self.assertEqual(len(identified), 4)
+        self.assertTrue(all(item["verificada"] and not item["afecta_residual"] for item in identified))
+        self.assertEqual(Decimal(result["resumen"]["diferencia_original"]), Decimal("19198.97"))
+        self.assertEqual(result["resumen"]["diferencia_residual_pendiente"], "0.00")
+        identified_ids = [item["id"] for item in identified]
         self.assertEqual(len(identified_ids), len(set(identified_ids)))
         self.assertFalse({
             item["id"] for item in explanation["pendientes"]["banco"]["movimientos"]
@@ -599,12 +623,12 @@ class DirectGuatemalaReconciliationTests(SimpleTestCase):
 
     def test_october_analysis_keeps_the_previous_cheque_header_format(self):
         self._clear_originals()
-        source = Path(__file__).resolve().parents[2] / "docs contared" / "GT"
+        source = Path(__file__).resolve().parents[2] / "docs contared" / "GT" / "INDUSTRIAL"
         october = source / "octubre"
         for path in october.glob("*.xlsx"):
             if "cheque" not in path.name.casefold():
                 shutil.copy2(path, self.job / "originales" / path.name)
-        old_format = source / "septiembre" / "Cheques en circulación.xlsx"
+        old_format = source / "Cheques en circulación.xlsx"
         parsed_old_format = _historical_cheques(old_format)
         self.assertEqual(parsed_old_format["periodo_corte"], "2026-08")
         self.assertTrue(any(
@@ -625,7 +649,7 @@ class DirectGuatemalaReconciliationTests(SimpleTestCase):
 
     def test_failed_cheque_file_reports_filename_and_reason(self):
         self._clear_originals()
-        source = Path(__file__).resolve().parents[2] / "docs contared" / "GT" / "octubre"
+        source = Path(__file__).resolve().parents[2] / "docs contared" / "GT" / "INDUSTRIAL" / "octubre"
         for path in source.glob("*.xlsx"):
             if "cheque" not in path.name.casefold():
                 shutil.copy2(path, self.job / "originales" / path.name)
@@ -845,6 +869,15 @@ class DirectAccountBindingTests(SimpleTestCase):
         self.assertIn("documentos_cuentas_multiples", {item["codigo"] for item in diagnostics})
 
 
+class DirectGytAccountIdentityTests(SimpleTestCase):
+    def test_confirmed_full_number_can_save_and_old_number_stays_rejected(self):
+        account = {"id": "gyt", "banco_id": "gyt-bank", "banco": "Banco GYT Continental", "numero": "09900003566", "moneda_codigo": "GTQ"}
+        result = {"banco": {"reconocimiento": {"contexto": {"cuenta_bancaria": "09900003566", "pais_codigo": "GT", "moneda_codigo": "GTQ"}}}}
+        self.assertEqual(_validate_account_result(account, [account], result, "GT")[0], [])
+        old = dict(account, numero="090003566")
+        self.assertIn("cuenta_numero_incompatible", {x["codigo"] for x in _validate_account_result(old, [old], result, "GT")[0]})
+
+
 class DirectDifferenceExplanationTests(SimpleTestCase):
     def _result(self, difference):
         return {
@@ -898,6 +931,20 @@ class DirectDifferenceExplanationTests(SimpleTestCase):
         self.assertEqual(result["resumen"]["diferencia_residual_pendiente"], "50.41")
         self.assertEqual(len(explanation["residual"]["partidas_aplicadas"]), 1)
         self.assertTrue(explanation["residual"]["partidas_aplicadas"][0]["afecta_residual"])
+
+    def test_saved_cleared_check_is_not_applied_to_difference(self):
+        result = self._result("19198.97")
+        result["resumen"]["partidas_conciliatorias"] = [{
+            "tipo": "cheque_historico_cobrado",
+            "diferencia_signo": "-3700.00",
+            "lado": "Banco",
+            "verificado": True,
+            "afecta_residual": True,
+        }]
+        _difference_explanation(result)
+        summary = result["resumen"]
+        self.assertEqual(summary["diferencia_residual_pendiente"], "19198.97")
+        self.assertEqual(summary["explicacion_diferencia"]["residual"]["partidas_aplicadas"], [])
 
     def test_explicit_cancellation_pairs_once_and_keeps_date_net(self):
         result = self._result("0.00")
@@ -1209,3 +1256,341 @@ class DirectDifferenceExplanationTests(SimpleTestCase):
             "Origen pendiente de revisar en el cierre anterior",
         )
         self.assertEqual(response.data["resultado"]["resumen"]["diferencia_residual_pendiente"], "25.00")
+
+class DirectReconciliationHistoryTests(SimpleTestCase):
+    def setUp(self):
+        import json
+        self.json = json
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.user_id = uuid4()
+        self.user = SupabaseUser(self.user_id)
+        self.scope = {"user_id": str(self.user_id), "company_id": "company", "country_code": "GT", "role": "administrador", "user_name": "Contabilidad"}
+        self.account = {"id": "account", "banco_id": "bank", "numero": "0040040592", "moneda_codigo": "GTQ"}
+
+    def write_job(self, job_id, **overrides):
+        job = {"id": job_id, "empresa_id": "company", "pais_codigo": "GT", "cuenta_id": "account", "banco_id": "bank", "estado": "finalizado", "version": 1, "periodo_sugerido": "2026-10", "progreso": [], "archivos": [], "creado_en": "2026-10-31T00:00:00Z", "actualizado_en": "2026-10-31T00:00:00Z", "resultado": {"resumen": {"diferencia_residual_pendiente": "0.00"}}}
+        job.update(overrides)
+        folder = self.root / "user" / job_id
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "metadata.json").write_text(self.json.dumps(job), encoding="utf-8")
+        return folder
+
+    def history(self, **filters):
+        request = APIRequestFactory().get("/", {"historial": "true", **filters})
+        force_authenticate(request, user=self.user)
+        with patch("contared_api.direct_reconciliation._access", return_value=self.scope), patch("contared_api.direct_reconciliation._scope_jobs_path", return_value=self.root), patch("contared_api.direct_reconciliation._database_saved_jobs", return_value=[]):
+            return DirectReconciliationListCreateView.as_view()(request)
+
+    def test_history_keeps_saved_versions_and_orders_by_date(self):
+        self.write_job("older", sustituido_por="newer", finalizado_en="2026-11-01T00:00:00Z")
+        self.write_job("newer", version=2, version_de="older", finalizado_en="2026-11-02T00:00:00Z")
+        self.write_job("draft", estado="preparado")
+        self.write_job("foreign", empresa_id="other-company")
+        self.write_job("other-account", cuenta_id="other-account")
+        response = self.history(cuenta_id="account")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([item["id"] for item in response.data["trabajos"]], ["newer", "older"])
+        self.assertEqual(response.data["trabajos"][1]["sustituido_por"], "newer")
+        self.assertEqual(response.data["trabajos"][0]["version_de"], "older")
+        self.assertEqual(len(self.history().data["trabajos"]), 3)
+
+    def test_default_name_uses_selected_bank_and_document_month_for_legacy_jobs(self):
+        from contared_api.direct_reconciliation import _job_response
+        account = dict(self.account, banco="Banco de Desarrollo Rural", numero="3445256003")
+        result = {"contexto_resultado": {"banco": "Banco Industrial", "cuenta": "0040040592", "periodo": "2026-08"}, "banco": {"reconocimiento": {"contexto": {"periodo_declarado": "2026-10"}}}}
+        folder = self.write_job("banrural", titulo="Banco Industrial · 0040040592 · Agosto 2026", cuenta_seleccionada=account, resultado=result)
+        job = self.json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+        response = _job_response(folder, job)
+        self.assertEqual(response["titulo"], "Banco de Desarrollo Rural · 3445256003 · Octubre 2026")
+        self.assertEqual(response["periodo_sugerido"], "2026-10")
+        self.assertEqual(response["resultado"]["contexto_resultado"]["cuenta"], "3445256003")
+        job["nombre"] = "Revision de Oscar"
+        self.assertEqual(_job_response(folder, job)["titulo"], "Revision de Oscar")
+
+    def test_saving_without_custom_name_persists_selected_identity(self):
+        module = "contared_api.direct_reconciliation"
+        account = dict(self.account, banco="Banco de Desarrollo Rural", numero="3445256003")
+        result = {"resumen": {"diferencia_residual_pendiente": "0.00"}, "contexto_resultado": {"banco": "Banco Industrial", "cuenta": "0040040592", "periodo": "2026-08"}, "banco": {"reconocimiento": {"contexto": {"periodo_declarado": "2026-10"}}}}
+        folder = self.write_job("banrural-save", estado="preparado", resultado=result)
+        request = APIRequestFactory().post("/", {"accion": "finalizar", "cuenta_id": "account", "nombre": ""}, format="json")
+        force_authenticate(request, user=self.user)
+        with patch(f"{module}._writer_access", return_value=self.scope), patch(f"{module}._job_path", return_value=folder), patch(f"{module}._validate_job_account", return_value=(account, None)), patch(f"{module}.transaction.atomic"), patch(f"{module}.connection"):
+            response = DirectReconciliationDetailView.as_view()(request, job_id="banrural-save")
+        self.assertEqual(response.status_code, 200)
+        saved = self.json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["titulo"], "Banco de Desarrollo Rural · 3445256003 · Octubre 2026")
+        self.assertEqual(saved["resultado"]["contexto_resultado"]["cuenta"], "3445256003")
+        self.assertEqual(saved["periodo_sugerido"], "2026-10")
+
+    def test_compact_history_omits_result_and_does_not_recalculate(self):
+        result = {"contexto_resultado": {"periodo": "2026-10"}, "resumen": {"explicacion_diferencia": {"residual": {"partidas_aplicadas": [{"tipo": "cheque_historico_cobrado"}]}}}, "movimientos_banco": [{"descripcion": "large private source data"}]}
+        self.write_job("compact", resultado=result)
+        with patch("contared_api.direct_reconciliation._difference_explanation") as recalculate:
+            response = self.history(resumen="true")
+        self.assertEqual(response.status_code, 200)
+        job = response.data["trabajos"][0]
+        self.assertEqual(job["id"], "compact")
+        self.assertNotIn("resultado", job)
+        self.assertNotIn("diagnosticos", job)
+        recalculate.assert_not_called()
+
+    def test_compact_database_history_projects_only_identity(self):
+        from contared_api.direct_reconciliation import _database_saved_jobs
+        result = {"contexto_resultado": {"periodo": "2026-10"}}
+        row = ("remote", "company", "GT", "user", "bank", "account", "GTQ", "2026-10", "finalizado", "Ana", 1, [], result, "2026-10-31", "2026-11-01", self.json.dumps(self.account))
+        with patch("contared_api.direct_reconciliation.connection") as database:
+            cursor = database.cursor.return_value.__enter__.return_value
+            cursor.fetchall.return_value = [row]
+            jobs = _database_saved_jobs(self.scope, account_id="account", summary_only=True)
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("jsonb_build_object('contexto_resultado'", sql)
+        self.assertNotIn("t.progreso, t.resultado,", sql)
+        self.assertEqual(params, ["company", "GT", "account"])
+        self.assertEqual(jobs[0]["cuenta_seleccionada"], self.account)
+
+    def test_saving_twice_keeps_two_reconciliations_for_same_account_and_month(self):
+        module = "contared_api.direct_reconciliation"
+        statements = []
+        for job_id in ("first", "second"):
+            folder = self.write_job(job_id, estado="preparado")
+            request = APIRequestFactory().post("/", {"accion": "finalizar", "cuenta_id": "account", "nombre": "Prueba " + job_id}, format="json")
+            force_authenticate(request, user=self.user)
+            with patch(f"{module}._writer_access", return_value=self.scope), patch(f"{module}._job_path", return_value=folder), patch(f"{module}._validate_job_account", return_value=(self.account, None)), patch(f"{module}.transaction.atomic"), patch(f"{module}.connection") as database:
+                response = DirectReconciliationDetailView.as_view()(request, job_id=job_id)
+                self.assertEqual(response.status_code, 200)
+                statements.extend(database.cursor.return_value.__enter__.return_value.execute.call_args_list)
+        self.assertEqual({item["id"] for item in self.history(cuenta_id="account").data["trabajos"]}, {"first", "second"})
+        self.assertEqual([call.args[1][0] for call in statements], ["first", "second"])
+        self.assertEqual([self.json.loads(call.args[1][-1])["contexto_resultado"]["nombre_conciliacion"] for call in statements], ["Prueba first", "Prueba second"])
+        self.assertTrue(all("ON CONFLICT (id)" in call.args[0] for call in statements))
+
+
+
+    def test_overlong_name_is_rejected_without_changing_saved_job(self):
+        folder = self.write_job("draft", estado="preparado")
+        request = APIRequestFactory().post("/", {"accion": "finalizar", "nombre": "x" * 121}, format="json")
+        force_authenticate(request, user=self.user)
+        with patch("contared_api.direct_reconciliation._writer_access", return_value=self.scope), patch("contared_api.direct_reconciliation._job_path", return_value=folder):
+            response = DirectReconciliationDetailView.as_view()(request, job_id="draft")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.json.loads((folder / "metadata.json").read_text(encoding="utf-8"))["estado"], "preparado")
+
+    def test_history_merges_database_results_without_duplicate_ids(self):
+        folder = self.write_job("local")
+        local = self.json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+        remote = {**local, "id": "remote", "nombre": "Cierre de agosto", "titulo": "Cierre de agosto"}
+        request = APIRequestFactory().get("/", {"historial": "true", "cuenta_id": "account"})
+        force_authenticate(request, user=self.user)
+        with patch("contared_api.direct_reconciliation._access", return_value=self.scope), patch("contared_api.direct_reconciliation._scope_jobs_path", return_value=self.root), patch("contared_api.direct_reconciliation._database_saved_jobs", return_value=[local, remote]) as backup:
+            response = DirectReconciliationListCreateView.as_view()(request)
+        self.assertEqual({job["id"] for job in response.data["trabajos"]}, {"local", "remote"})
+        backup.assert_called_once_with(self.scope, account_id="account", bank_id="")
+        recovered = next(job for job in response.data["trabajos"] if job["id"] == "remote")
+        self.assertEqual(recovered["nombre"], "Cierre de agosto")
+        self.assertFalse(recovered["originales_disponibles"])
+
+    def test_database_query_preserves_scope_and_name(self):
+        from contared_api.direct_reconciliation import _database_saved_jobs
+        result = {"contexto_resultado": {"nombre_conciliacion": "Agosto revisado"}}
+        row = ("remote", "company", "GT", "user", "bank", "account", "GTQ", "2026-08", "finalizado", "Ana", 2, [], result, "2026-08-31", "2026-09-01")
+        row += (self.json.dumps(self.account),)
+        with patch("contared_api.direct_reconciliation.connection") as database:
+            cursor = database.cursor.return_value.__enter__.return_value
+            cursor.fetchall.return_value = [row]
+            jobs = _database_saved_jobs(self.scope, account_id="account", job_id="remote")
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("t.empresa_id::text=%s AND t.pais_codigo=%s", sql)
+        self.assertEqual(params, ["company", "GT", "account", "remote"])
+        self.assertEqual(jobs[0]["nombre"], "Agosto revisado")
+        self.assertEqual(jobs[0]["cuenta_seleccionada"], self.account)
+
+    def test_opening_database_only_result_restores_metadata_without_fake_originals(self):
+        from contared_api.direct_reconciliation import _load_persisted_job, _job_response
+        folder = self.root / "user" / "remote"
+        job = {"id": "remote", "empresa_id": "company", "pais_codigo": "GT", "cuenta_id": "account", "estado": "finalizado", "progreso": [], "archivos": [], "creado_en": "2026-08-31", "actualizado_en": "2026-08-31", "resultado": {"contexto_resultado": {"nombre_conciliacion": "Agosto revisado"}}}
+        with patch("contared_api.direct_reconciliation._job_path", return_value=folder), patch("contared_api.direct_reconciliation._database_saved_jobs", return_value=[job]) as backup:
+            recovered_dir, recovered = _load_persisted_job(self.scope, "remote")
+            _load_persisted_job(self.scope, "remote")
+        backup.assert_called_once_with(self.scope, job_id="remote")
+        self.assertTrue((folder / "metadata.json").exists())
+        response = _job_response(recovered_dir, recovered)
+        self.assertEqual(response["nombre"], "Agosto revisado")
+        self.assertFalse(response["originales_disponibles"])
+
+
+    def test_delete_removes_only_selected_database_job_and_local_snapshot(self):
+        folder = self.write_job("delete-me")
+        job = self.json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+        request = APIRequestFactory().delete("/")
+        force_authenticate(request, user=self.user)
+        with patch("contared_api.direct_reconciliation._access", return_value=self.scope), patch("contared_api.direct_reconciliation._load_persisted_job", return_value=(folder, job)), patch("contared_api.direct_reconciliation.transaction.atomic"), patch("contared_api.direct_reconciliation.connection") as database:
+            response = DirectReconciliationDetailView.as_view()(request, job_id="delete-me")
+        self.assertEqual(response.status_code, 204)
+        sql, params = database.cursor.return_value.__enter__.return_value.execute.call_args.args
+        self.assertIn("empresa_id::text=%s AND pais_codigo=%s", sql)
+        self.assertEqual(params, ["delete-me", "company", "GT"])
+        self.assertFalse(folder.exists())
+
+class DirectOutstandingChequeTests(SimpleTestCase):
+    def test_prior_consolidated_cheques_collected_in_month_are_not_in_final_integration(self):
+        from contared_api.direct_reconciliation import _biq_cheques_en_circulacion
+        for month, previous in (("2026-10", "2026-09"), ("2026-11", "2026-10")):
+            with self.subTest(month=month):
+                result = {
+                    "banco": {"reconocimiento": {"contexto": {"pais_codigo": "GT", "cuenta_bancaria": "0040040592", "periodo_declarado": month}}},
+                    "libros": {"reconocimiento": {"contexto": {"codigo_contable": "1101030103", "periodo_declarado": month}}},
+                    "proceso_conciliacion": {"movimientos_sin_contraparte": {"banco": [], "contabilidad": []}},
+                    "movimientos_banco": [{"codigo_tt": "CQ", "numero_cheque": "1001", "monto": "-50.00", "fecha": month + "-05"}],
+                    "cheques": [{"periodo_corte": previous, "registros": [
+                        {"numero_documento": "1001", "monto": "-50.00", "cobro_identificado": [{"movimiento_id": "paid"}]},
+                        {"numero_documento": "1002", "monto": "-75.00", "archivo": "consolidado.xlsx", "hoja": "Cheques", "fila": 3},
+                    ]}],
+                }
+                integration = _biq_cheques_en_circulacion(result)
+                self.assertEqual([item["numero"] for item in integration], ["1002"])
+                self.assertEqual(sum(Decimal(item["importe"]) for item in integration), Decimal("75.00"))
+
+class DirectChequeCollectionRegressionTests(SimpleTestCase):
+    def result(self):
+        result = DirectDifferenceExplanationTests()._result("75.00")
+        result["contexto_resultado"] = {"periodo": "2026-09"}
+        result["banco"]["reconocimiento"]["contexto"].update({"pais_codigo": "GT", "cuenta_bancaria": "0040040592", "moneda_codigo": "GTQ", "periodo_declarado": "2026-09"})
+        result["libros"]["reconocimiento"]["contexto"].update({"codigo_contable": "1101030103", "moneda_codigo": "GTQ", "periodo_declarado": "2026-09"})
+        result["cheques"] = [{"periodo_corte": "2026-08", "registros": [{"numero_documento": "001001.0", "fecha": "01/07/2026", "monto": "-50.00", "archivo": "corte.xlsx", "hoja": "Cheques", "fila": 2}, {"numero_documento": "1002", "monto": "-75.00", "archivo": "corte.xlsx", "hoja": "Cheques", "fila": 3}]}]
+        result["movimientos_banco"] = [{"codigo_tt": "CQ", "fecha": "2026-09-02", "referencia": "1001", "monto": "-50.00", "fila_origen": 5, "datos_originales": {"archivo": "banco.xlsx", "hoja": "Estado"}}]
+        return result
+
+    def test_number_format_is_normalized_and_collected_cheque_is_not_applied(self):
+        from contared_api.direct_reconciliation import _identify_historical_cheque_collections
+        result = self.result()
+        _identify_historical_cheque_collections(result)
+        _difference_explanation(result)
+        self.assertEqual([item["numero"] for item in result["integracion_cheques"]], ["1002"])
+        self.assertEqual(result["resumen"]["cuadro_conciliacion"]["diferencia_explicada"], "75.00")
+        self.assertEqual(result["resumen"]["cuadro_conciliacion"]["importe_sin_explicar"], "0.00")
+
+    def test_same_amount_different_cheques_are_kept_distinct(self):
+        from contared_api.direct_reconciliation import _identify_historical_cheque_collections
+        result = self.result()
+        result["cheques"][0]["registros"] = [{"numero_documento": "13700", "monto": "-23456.25"}]
+        result["movimientos_banco"][0].update(referencia="13702", monto="-23456.25")
+        _identify_historical_cheque_collections(result)
+        _difference_explanation(result)
+        self.assertFalse(result["cheques"][0]["registros"][0]["cobro_identificado"])
+        self.assertEqual(result["integracion_cheques"][0]["numero"], "13700")
+        self.assertFalse(result["resumen"]["cuadro_conciliacion"]["coincide_con_diferencia_original"])
+
+    def test_matching_number_requires_matching_amount_and_no_future_payment(self):
+        from contared_api.direct_reconciliation import _identify_historical_cheque_collections
+        for update in ({"monto": "-49.99"}, {"fecha": "2026-10-01"}):
+            with self.subTest(update=update):
+                result = self.result()
+                result["movimientos_banco"][0].update(update)
+                _identify_historical_cheque_collections(result)
+                self.assertFalse(result["cheques"][0]["registros"][0]["cobro_identificado"])
+
+    def test_prior_month_evidence_removes_stale_cheque_for_same_account_only(self):
+        import json
+        from contared_api.direct_reconciliation import _historical_difference_evidence
+        result = self.result()
+        prior_movement = result["movimientos_banco"].pop()
+        prior_movement["fecha"] = "2026-08-02"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "user" / "previous"
+            path.mkdir(parents=True)
+            previous = {"id": "previous", "empresa_id": "company", "pais_codigo": "GT", "cuenta_id": "account", "moneda_codigo": "GTQ", "estado": "finalizado", "periodo_sugerido": "2026-08", "resultado": {"banco": {"reconocimiento": {"contexto": {"cuenta_bancaria": "0040040592", "moneda_codigo": "GTQ"}}}, "movimientos_banco": [prior_movement]}}
+            (path / "metadata.json").write_text(json.dumps(previous), encoding="utf-8")
+            with patch("contared_api.direct_reconciliation._scope_jobs_path", return_value=root):
+                _difference_explanation(result)
+                _historical_difference_evidence(result, {"company_id": "company", "country_code": "GT"}, {"id": "account", "moneda_codigo": "GTQ"})
+            self.assertEqual([item["numero"] for item in result["integracion_cheques"]], ["1002"])
+            self.assertEqual(result["cheques"][0]["registros"][0]["cobro_identificado"][0]["trabajo_id"], "previous")
+            # Another account must never inherit that payment evidence.
+            with patch("contared_api.direct_reconciliation._scope_jobs_path", return_value=root):
+                _historical_difference_evidence(result, {"company_id": "company", "country_code": "GT"}, {"id": "different", "moneda_codigo": "GTQ"})
+            self.assertEqual(len(result["integracion_cheques"]), 2)
+
+    def test_shared_table_excludes_collected_cheque_and_groups_centavos(self):
+        from contared_api.direct_reconciliation import _reconciliation_adjustments
+        result = self.result()
+        result["resumen"]["explicacion_diferencia"] = {"residual": {"partidas_aplicadas": [
+            {"tipo": "cheque_historico_cobrado", "lado": "Banco", "impacto_residual": "-50.00"},
+            {"tipo": "cheque_en_circulacion", "lado": "Contabilidad", "impacto_residual": "-74.99"},
+            {"tipo": "diferencia_por_centavos", "lado": "Contabilidad", "impacto_residual": "-0.01"},
+        ]}}
+        table = _reconciliation_adjustments(result)
+        self.assertEqual(table["grupos"][1]["contabilidad"], "74.99")
+        self.assertEqual(table["grupos"][2]["contabilidad"], "0.01")
+        self.assertEqual(table["diferencia_explicada"], "75.00")
+        self.assertTrue(table["coincide_con_diferencia_original"])
+
+    def test_bank_only_collected_cheque_is_not_used_to_force_the_summary(self):
+        from contared_api.direct_reconciliation import _identify_historical_cheque_collections
+        result = self.result()
+        result["cheques"][0]["registros"][1]["monto"] = "-100.00"
+        movement = {"codigo_tt": "CQ", "fecha": "2026-09-05", "referencia": "13702", "monto": "-25.00"}
+        result["movimientos_banco"].append(movement)
+        result["proceso_conciliacion"]["movimientos_sin_contraparte"]["banco"] = [{"movimiento_id": "bank:1", "movimiento": movement}]
+        _identify_historical_cheque_collections(result)
+        _difference_explanation(result)
+        table = result["resumen"]["cuadro_conciliacion"]
+        self.assertFalse(table["incluye_partidas_por_revisar"])
+        self.assertEqual(table["diferencia_explicada"], "100.00")
+        self.assertEqual(table["importe_sin_explicar"], "-25.00")
+        self.assertEqual(result["resumen"]["diferencia_residual_pendiente"], "-25.00")
+        self.assertFalse(result["resumen"]["explicacion_diferencia"]["causa_determinada"])
+        self.assertEqual([item["numero"] for item in result["integracion_cheques"]], ["1002"])
+
+    def test_review_exclusion_is_scoped_and_does_not_mark_a_cheque_paid(self):
+        from copy import deepcopy
+        from contared_api.direct_reconciliation import _identify_historical_cheque_collections
+        base = self.result()
+        base["movimientos_banco"] = []
+        review = {"periodo": "2026-09", "cuenta": "0040040592", "numero": "1001", "importe": "50.00", "archivo": "corte.xlsx", "hoja": "Cheques", "fila": 2, "resolucion": "excluir_del_listado", "motivo": "Revision indicada por Contabilidad"}
+        for change, expected in (({}, ["1002"]), ({"periodo": "2026-08"}, ["1001", "1002"]), ({"cuenta": "otra"}, ["1001", "1002"]), ({"fila": 9}, ["1001", "1002"]), ({"archivo": "otro.xlsx"}, ["1001", "1002"])):
+            with self.subTest(change=change):
+                result = deepcopy(base)
+                result["revisiones_cheques"] = [dict(review, **change)]
+                _identify_historical_cheque_collections(result)
+                _difference_explanation(result)
+                self.assertEqual([item["numero"] for item in result["integracion_cheques"]], expected)
+                self.assertFalse(result["cheques"][0]["registros"][0]["cobro_identificado"])
+
+    def test_reviewed_exclusion_keeps_independent_non_cheque_difference_visible(self):
+        from contared_api.direct_reconciliation import _identify_historical_cheque_collections
+        result = self.result()
+        result["movimientos_banco"] = []
+        result["revisiones_cheques"] = [{"periodo": "2026-09", "cuenta": "0040040592", "numero": "1001", "importe": "50.00", "archivo": "corte.xlsx", "hoja": "Cheques", "fila": 2, "resolucion": "excluir_del_listado", "motivo": "Revision de Contabilidad"}]
+        result["proceso_conciliacion"]["movimientos_sin_contraparte"] = {"banco": [{"movimiento": {"codigo_tt": "DE", "monto": "10.00"}}], "contabilidad": [{"movimiento": {"codigo_tt": "DP", "monto": "10.01"}}]}
+        _identify_historical_cheque_collections(result)
+        _difference_explanation(result)
+        table = result["resumen"]["cuadro_conciliacion"]
+        self.assertEqual(table["grupos"][1]["contabilidad"], "75.00")
+        self.assertEqual(table["grupos"][2]["contabilidad"], "-0.01")
+        self.assertEqual(table["importe_sin_explicar"], "0.01")
+        self.assertFalse(table["coincide_con_diferencia_original"])
+
+    def test_pdf_uses_same_total_as_detail_and_only_lists_outstanding_cheques(self):
+        from io import BytesIO
+        from reportlab.platypus import Table as RealTable
+        from contared_api.direct_reconciliation import DirectReconciliationReportView, _identify_historical_cheque_collections
+        result = self.result()
+        _identify_historical_cheque_collections(result)
+        _difference_explanation(result)
+        tables = []
+        def table(data, *args, **kwargs):
+            tables.append([[cell.getPlainText() if hasattr(cell, "getPlainText") else cell for cell in row] for row in data])
+            return RealTable(data, *args, **kwargs)
+        output = BytesIO()
+        with patch("contared_api.direct_reconciliation.Table", side_effect=table):
+            DirectReconciliationReportView()._pdf_summary(output, {"company_id": "company", "country_code": "GT"}, {"pais_codigo": "GT", "periodo_sugerido": "2026-09", "estado": "preparado"}, result)
+        self.assertTrue(output.getvalue().startswith(b"%PDF"))
+        labels = lambda row: row[0].getPlainText() if hasattr(row[0], "getPlainText") else str(row[0])
+        check_row = next(row for data in tables for row in data if labels(row) == "Cheques en circulación")
+        self.assertEqual(check_row[1:3], ["(+) Q75.00", "(+) Q0.00"])
+        total = next(row for data in tables for row in data if labels(row) == "Total cheques pendientes")
+        self.assertEqual(total[1], "Q75.00")
+        self.assertFalse(any(labels(row) == "1001" for data in tables for row in data))

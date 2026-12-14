@@ -2,6 +2,7 @@ import hmac
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -669,6 +670,43 @@ def _database_failure(exc):
     raise DatabaseUnavailable() from exc
 
 
+def _list_identity_details(users):
+    missing_ids = {user["auth_user_id"] for user in users if user["auth_user_id"] and not user["correo"]}
+    pending_emails = {user["correo"].casefold() for user in users if not user["auth_user_id"] and user["correo"] and user["estado_invitacion"] in ("pendiente", "fallida")}
+
+    def find_pending():
+        found = {}
+        for page in range(1, 101):
+            data = _admin_request("GET", "/admin/users?" + urlencode({"page": page, "per_page": 100}))
+            rows = data.get("users") if isinstance(data, dict) else None
+            if not isinstance(rows, list):
+                raise SupabaseAdminRequestError(code="invalid_response", operation="identity lookup")
+            for row in rows:
+                email = row.get("email") if isinstance(row, dict) else None
+                if isinstance(email, str) and email.casefold() in pending_emails:
+                    found[email.casefold()] = row
+            if pending_emails.issubset(found) or len(rows) < 100:
+                return found
+        raise SupabaseAdminRequestError(code="pagination_limit", operation="identity lookup")
+
+    tasks = [(identity, lambda identity=identity: _get_auth_user(identity)) for identity in missing_ids]
+    if pending_emails:
+        tasks.append((None, find_pending))
+    if not tasks:
+        return {}, {}
+    try:
+        if len(tasks) == 1:
+            details = {tasks[0][0]: tasks[0][1]()}
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+                futures = [(key, pool.submit(task)) for key, task in tasks]
+                details = {key: future.result() for key, future in futures}
+    except SupabaseAdminRequestError as exc:
+        _log_auth_failure(exc)
+        raise SupabaseAdminUnavailable(_provider_failure_detail(exc)) from exc
+    return {key: value for key, value in details.items() if key is not None}, details.get(None, {})
+
+
 def _query_users(scope):
     try:
         with transaction.atomic():
@@ -729,27 +767,16 @@ def _query_users(scope):
             "rol": row[12],
             "activo": row[13],
         })
+    identities, pending_identities = _list_identity_details(list(users.values()))
     for user in users.values():
         auth_user_id = user.pop("auth_user_id")
         user["tiene_identidad_auth"] = bool(auth_user_id)
         if not user["correo"] and auth_user_id:
-            try:
-                auth_user = _get_auth_user(auth_user_id)
-            except SupabaseAdminRequestError as exc:
-                _log_auth_failure(exc)
-                raise SupabaseAdminUnavailable(_provider_failure_detail(exc)) from exc
+            auth_user = identities[auth_user_id]
             user["correo"] = auth_user["email"]
             user["correo_pendiente"] = auth_user.get("new_email") or user["correo_pendiente"]
-        elif (
-            not auth_user_id
-            and user["correo"]
-            and user["estado_invitacion"] in ("pendiente", "fallida")
-        ):
-            try:
-                user["tiene_identidad_auth"] = bool(_find_auth_user(user["correo"]))
-            except SupabaseAdminRequestError as exc:
-                _log_auth_failure(exc)
-                raise SupabaseAdminUnavailable(_provider_failure_detail(exc)) from exc
+        elif not auth_user_id and user["correo"] and user["estado_invitacion"] in ("pendiente", "fallida"):
+            user["tiene_identidad_auth"] = bool(pending_identities.get(user["correo"].casefold()))
     return list(users.values())
 
 

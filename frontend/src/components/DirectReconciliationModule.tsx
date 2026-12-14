@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import "./DirectReconciliationModule.css";
+import ReconciliationAiHelp from "./ReconciliationAiHelp";
 import ReconciliationDashboard, { type SourceLocation, type SourceRow } from "./ReconciliationDashboard";
 
 type Props = {
@@ -17,6 +18,7 @@ type Props = {
   onBackToAccount?: () => void;
   onBackToBank?: () => void;
   onSavedAccount?: (accountId: string) => void;
+  onNewReconciliation?: (accountId: string) => void;
 };
 
 type DocumentFile = { name: string; size: number; lastModified: number };
@@ -120,6 +122,11 @@ export default function DirectReconciliationModule(props: Props) {
   const [documentFiles, setDocumentFiles] = useState<File[]>([]);
   const [historyJobs, setHistoryJobs] = useState<Record<string, unknown>[]>([]);
   const [activeJobId, setActiveJobId] = useState("");
+  const [activeJobSaved, setActiveJobSaved] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(props.mode === "history");
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [historyReload, setHistoryReload] = useState(0);
   const [activeJobAccountId, setActiveJobAccountId] = useState("");
   const [apiError, setApiError] = useState("");
   const [activeResult, setActiveResult] = useState<Record<string, any> | null>(null);
@@ -133,6 +140,15 @@ export default function DirectReconciliationModule(props: Props) {
   const [accountError, setAccountError] = useState("");
   const [accountReload, setAccountReload] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [reconciliationName, setReconciliationName] = useState("");
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false);
+  const [sourceFilesAvailable, setSourceFilesAvailable] = useState(true);
+  const saveDialogRef = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = saveDialogRef.current;
+    if (saveDialogOpen && dialog && !dialog.open) dialog.showModal();
+    if (!saveDialogOpen && dialog?.open) dialog.close();
+  }, [saveDialogOpen]);
   const savingRef = useRef(false);
   const [selectedPeriod, setSelectedPeriod] = useState(() => {
     const now = new Date();
@@ -152,7 +168,7 @@ export default function DirectReconciliationModule(props: Props) {
   const closureReplacementName = useRef<string | undefined>(undefined);
   const replacingIndex = useRef<number | null>(null);
   const storageKey = `contared-direct-${props.session.user.id}-${props.companyId}-${props.countryCode}`;
-  const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "");
+  const apiBaseUrl = import.meta.env.DEV ? window.location.origin : (import.meta.env.VITE_API_BASE_URL as string | undefined ?? "").replace(/\/$/, "");
   const authHeaders = { Authorization: `Bearer ${props.session.access_token}` };
 
   useEffect(() => {
@@ -196,17 +212,28 @@ export default function DirectReconciliationModule(props: Props) {
 
   useEffect(() => {
     if (!apiBaseUrl || props.mode !== "history") return;
-    const params = new URLSearchParams({ empresa_id: props.companyId, pais_codigo: props.countryCode, historial: "true" });
+    const controller = new AbortController();
+    setHistoryLoading(true);
+    setHistoryLoaded(false);
+    setHistoryError("");
+    setApiError("");
+    const params = new URLSearchParams({ empresa_id: props.companyId, pais_codigo: props.countryCode, historial: "true", resumen: "true" });
     if (props.cuentaId) params.set("cuenta_id", props.cuentaId);
     if (props.bancoId) params.set("banco_id", props.bancoId);
-    void fetch(`${apiBaseUrl}/api/v1/conciliaciones-directas/trabajos/?${params}`, { headers: authHeaders })
+    void fetch(`${apiBaseUrl}/api/v1/conciliaciones-directas/trabajos/?${params}`, { headers: authHeaders, signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error(await responseError(response, `No se pudo cargar el historial (HTTP ${response.status}).`));
         const payload = await response.json() as { trabajos: Record<string, unknown>[] };
-        setHistoryJobs(payload.trabajos ?? []);
+        if (!controller.signal.aborted) setHistoryJobs(payload.trabajos ?? []);
       })
-      .catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo cargar el historial."));
-  }, [apiBaseUrl, props.mode, props.companyId, props.countryCode, props.session.access_token, props.cuentaId, props.bancoId]);
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setHistoryError(error instanceof Error ? error.message : "No se pudo cargar el historial.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) { setHistoryLoading(false); setHistoryLoaded(true); }
+      });
+    return () => controller.abort();
+  }, [apiBaseUrl, props.mode, props.companyId, props.countryCode, props.session.access_token, props.cuentaId, props.bancoId, historyReload]);
 
   useEffect(() => {
     try {
@@ -284,10 +311,13 @@ export default function DirectReconciliationModule(props: Props) {
     setApiError("");
     const params = new URLSearchParams({ empresa_id: props.companyId, pais_codigo: props.countryCode });
     if (requestedAccountId) params.set("cuenta_id", requestedAccountId);
-    const response = await fetch(`${apiBaseUrl}/api/v1/conciliaciones-directas/trabajos/${jobId}/?${params}`, { headers: authHeaders });
+    const response = await fetch(`${apiBaseUrl}/api/v1/conciliaciones-directas/trabajos/${jobId}/?${params}`, { headers: authHeaders, cache: "no-store" });
     if (!response.ok) throw new Error(await responseError(response, `No se pudo recuperar el trabajo (HTTP ${response.status}).`));
     const job = await response.json() as { id: string; cuenta_id?: string; cuenta_seleccionada?: AccountOption; vinculacion_cuenta?: AccountLinkSuggestion | null; resultado?: Record<string, any>; estado: string };
     setActiveJobId(job.id);
+    setReconciliationName((job as { nombre?: string }).nombre ?? "");
+    setSourceFilesAvailable((job as { originales_disponibles?: boolean }).originales_disponibles !== false);
+    setActiveJobSaved(["finalizado", "finalizado_con_pendientes", "aprobado"].includes(job.estado));
     setActiveJobAccountId(job.cuenta_id ?? "");
     if (job.cuenta_seleccionada) setSelectedAccount(job.cuenta_seleccionada);
     setAccountLinkSuggestion(job.vinculacion_cuenta ?? null);
@@ -366,6 +396,7 @@ export default function DirectReconciliationModule(props: Props) {
     if (activeJobId && activeJobAccountId !== account.id) {
       if (!window.confirm("El resultado analizado no se reasignará. Para usar esta cuenta debes iniciar un análisis nuevo con los documentos actuales. ¿Continuar?")) return;
       setActiveJobId("");
+      setActiveJobSaved(false);
       setActiveJobAccountId("");
       setActiveResult(null);
       setAccountLinkSuggestion(null);
@@ -422,6 +453,9 @@ export default function DirectReconciliationModule(props: Props) {
         resultado?: Record<string, any>;
       };
       setActiveJobId(job.id);
+    setReconciliationName((job as { nombre?: string }).nombre ?? "");
+    setSourceFilesAvailable((job as { originales_disponibles?: boolean }).originales_disponibles !== false);
+    setActiveJobSaved(["finalizado", "finalizado_con_pendientes", "aprobado"].includes(job.estado));
       setActiveJobAccountId(job.cuenta_id);
       if (job.cuenta_seleccionada) setSelectedAccount(job.cuenta_seleccionada);
       setAccountLinkSuggestion(job.vinculacion_cuenta ?? null);
@@ -533,14 +567,18 @@ export default function DirectReconciliationModule(props: Props) {
           pais_codigo: props.countryCode,
           cuenta_id: activeJobAccountId,
           accion: "finalizar",
+          nombre: reconciliationName.trim(),
         }),
       });
       if (!response.ok) throw new Error(await responseError(response, `No se pudo guardar el trabajo (HTTP ${response.status}).`));
       const savedJob = await response.json() as { cuenta_id?: string };
+      setSaveDialogOpen(false);
+      setReconciliationName("");
       setDocumentFiles([]);
       setDocuments([]);
       setActiveResult(null);
       setActiveJobId("");
+      setActiveJobSaved(false);
       setActiveJobAccountId("");
       setStage("idle");
       localStorage.removeItem(storageKey);
@@ -555,7 +593,7 @@ export default function DirectReconciliationModule(props: Props) {
 
   async function recalculateJob(jobId = activeJobId, accountId = activeJobAccountId, replacementFiles?: File[], replacementName?: string) {
     if (!jobId || !apiBaseUrl) return;
-    if (!window.confirm("Se sustituirá el resultado visible solo cuando termine el recálculo. El resultado anterior se conservará si ocurre un fallo.")) return;
+    if (!window.confirm("Se creará una nueva versión. La conciliación guardada se conservará en el historial; guardá la nueva versión al terminar.")) return;
     setApiError("");
     setStage("analyzing");
     try {
@@ -577,6 +615,9 @@ export default function DirectReconciliationModule(props: Props) {
       if (!response.ok) throw new Error(await responseError(response, `No se pudo recalcular (HTTP ${response.status}).`));
       const job = await response.json() as { id: string; cuenta_id?: string; cuenta_seleccionada?: AccountOption; vinculacion_cuenta?: AccountLinkSuggestion | null; resultado?: Record<string, any>; estado: string };
       setActiveJobId(job.id);
+    setReconciliationName((job as { nombre?: string }).nombre ?? "");
+    setSourceFilesAvailable((job as { originales_disponibles?: boolean }).originales_disponibles !== false);
+    setActiveJobSaved(["finalizado", "finalizado_con_pendientes", "aprobado"].includes(job.estado));
       setActiveJobAccountId(job.cuenta_id ?? accountId);
       if (job.cuenta_seleccionada) setSelectedAccount(job.cuenta_seleccionada);
       setAccountLinkSuggestion(job.vinculacion_cuenta ?? null);
@@ -707,6 +748,7 @@ export default function DirectReconciliationModule(props: Props) {
         setDocumentFiles([]);
         setDocuments([]);
         setActiveJobId("");
+      setActiveJobSaved(false);
         setActiveResult(null);
         setStage("idle");
         localStorage.removeItem(storageKey);
@@ -718,27 +760,56 @@ export default function DirectReconciliationModule(props: Props) {
     }
   }
 
+  const aiHelp = activeJobId && activeResult ? <ReconciliationAiHelp
+    key={`${props.session.user.id}:${props.companyId}:${props.countryCode}:${props.role}:${activeJobId}`}
+    resultVersion={activeResult} apiBaseUrl={apiBaseUrl} accessToken={props.session.access_token}
+    companyId={props.companyId} countryCode={props.countryCode} accountId={activeJobAccountId} jobId={activeJobId}
+    canEdit={props.role === "administrador" || props.role === "auxiliar"}
+    onApplied={async (jobId, accountId) => { await loadJob(jobId, accountId); setHistoryReload((value) => value + 1); }}
+    onOpenSource={(filename) => void downloadSource(filename).catch((reason: unknown) => setApiError(reason instanceof Error ? reason.message : "No se pudo abrir el documento."))}
+  /> : undefined;
+
+  const saveDialog = <dialog ref={saveDialogRef} className="account-modal" aria-labelledby="save-reconciliation-title" onCancel={(event) => { event.preventDefault(); if (!saving) setSaveDialogOpen(false); }}>
+    <form onSubmit={(event) => { event.preventDefault(); void saveToHistory(); }}>
+      <h2 id="save-reconciliation-title">Guardar conciliación</h2>
+      <label>Nombre de la conciliación (opcional)
+        <input autoFocus type="text" maxLength={120} value={reconciliationName} onChange={(event) => setReconciliationName(event.target.value)} placeholder="Nombre opcional" />
+      </label>
+      <p>Si lo dejás vacío, se identificará por banco, cuenta y período.</p>
+      {apiError && <p className="notice error" role="alert">{apiError}</p>}
+      <div className="document-actions">
+        <button type="button" className="quiet-button" disabled={saving} onClick={() => setSaveDialogOpen(false)}>Cancelar</button>
+        <button type="submit" className="primary-button" disabled={saving}>{saving ? "Guardando…" : "Guardar conciliación"}</button>
+      </div>
+    </form>
+  </dialog>;
+
   if (props.mode === "history") {
     return <section className="direct-module">
-      <header><p className="eyebrow">CONCILIACIONES</p><h1>Conciliaciones de la cuenta o banco</h1>{props.cuentaId && <button type="button" className="quiet-button" onClick={props.onBackToAccount}>Volver a la cuenta</button>}{props.bancoId && <button type="button" className="quiet-button" onClick={props.onBackToBank}>Volver al banco</button>}</header>
+      {saveDialog}
+      <header><p className="eyebrow">CONCILIACIONES</p><h1>{props.cuentaId ? "Historial de la cuenta" : props.bancoId ? "Historial del banco" : "Historial de conciliaciones"}</h1>{props.cuentaId && <button type="button" className="primary-button" onClick={() => props.onNewReconciliation?.(props.cuentaId!)}>Nueva conciliación para esta cuenta</button>}{props.cuentaId && <button type="button" className="quiet-button" onClick={props.onBackToAccount}>Volver a la cuenta</button>}{props.bancoId && <button type="button" className="quiet-button" onClick={props.onBackToBank}>Volver al banco</button>}</header>
       {apiError && <div className="notice error" role="alert"><span>{apiError}</span><button type="button" className="quiet-button" onClick={() => window.location.reload()}>Reintentar</button></div>}
       <input ref={closureReplaceInput} hidden type="file" accept=".xlsx,.xls" onChange={(event) => {
         const file = event.target.files?.[0];
         if (file) void recalculateJob(activeJobId, activeJobAccountId, [file], closureReplacementName.current).catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo reemplazar el archivo."));
         event.currentTarget.value = "";
       }} />
+      {activeResult && !sourceFilesAvailable && <p className="notice warning">Los documentos originales no están disponibles aquí. Podés consultar y descargar el resultado guardado.</p>}
       {activeResult && <ReconciliationDashboard
         result={activeResult}
+        aiHelp={aiHelp}
         job={historyJobs.find((item) => String(item.id) === activeJobId)}
         companyName={props.companyName}
         countryCode={props.countryCode}
-        saved={true}
+        saved={activeJobSaved}
+        saving={saving}
+        onSave={() => setSaveDialogOpen(true)}
         onBackToHistory={returnFromPreviousReconciliation}
         onBackLabel={dashboardReturnState ? "Volver a la conciliación" : undefined}
         onDownloadExcel={downloadWorkbook}
         onDownloadPdf={downloadPdf}
         onPrint={() => window.print()}
-        onRecalculate={() => void recalculateJob(activeJobId)}
+        onRecalculate={sourceFilesAvailable ? () => void recalculateJob(activeJobId) : undefined}
         canEdit={props.role === "administrador" || props.role === "auxiliar"}
         onResolveClosingBalance={resolveClosingBalance}
         onConfirmObservation={confirmObservation}
@@ -747,8 +818,15 @@ export default function DirectReconciliationModule(props: Props) {
         onOpenSource={(filename) => void downloadSource(filename).catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo abrir el documento de origen."))}
         onReadSourceRow={readSourceRow}
       />}
-      <div className="direct-card">
-        {!historyJobs.length ? <p>No hay trabajos registrados en el servidor para este usuario, empresa y país.</p> : <ul className="document-list">
+      <div className="direct-card history-card" aria-busy={historyLoading || !historyLoaded}>
+        <div className="history-card-header">
+          <h2>Conciliaciones guardadas{historyLoaded && !historyLoading && !historyError ? ` (${historyJobs.length})` : ""}</h2>
+          <span className={`history-load-status ${historyError ? "failed" : historyLoading || !historyLoaded ? "loading" : "ready"}`} role="status" aria-live="polite">
+            {historyError ? "No se pudo cargar" : historyLoading || !historyLoaded ? <><span className="history-spinner" aria-hidden="true" />Cargando historial...</> : "✓ Historial actualizado"}
+          </span>
+        </div>
+        <p>Podés guardar varias conciliaciones de la misma cuenta y período. Las versiones anteriores se conservan.</p>
+        {historyError ? <div className="notice error" role="alert"><p>{historyError}</p><button type="button" className="secondary-button" onClick={() => setHistoryReload((value) => value + 1)}>Reintentar</button></div> : historyLoading || !historyLoaded ? <div className="history-loading-preview" aria-hidden="true"><div /><div /><div /></div> : !historyJobs.length ? <p className="history-empty">No hay conciliaciones guardadas para los filtros seleccionados.</p> : <ul className="document-list history-list">
           {historyJobs.map((job) => <li key={String(job.id)}>
             {(() => {
               const context = (job.contexto as Record<string, unknown> | undefined) ?? {};
@@ -760,11 +838,11 @@ export default function DirectReconciliationModule(props: Props) {
                 ? job.responsable_nombre
                 : "Responsable no disponible";
               const date = formatJobDate(job.finalizado_en ?? job.actualizado_en);
-              return <span className="history-job-identification"><strong>{bank} · {account}</strong><small>{period}</small><small>{formatStateLabel(job.estado)} · {responsible} · {date}</small></span>;
+              return <span className="history-job-identification"><strong>{String(job.nombre || job.titulo || `${bank} · ${account}`)}</strong><small>{bank} · {account}</small><small>{period} · Versión {String(job.version ?? 1)} · Registro {String(job.id).slice(0, 8)}</small><small>{formatStateLabel(job.estado)} · {responsible} · {date}</small></span>;
             })()}
             <span className="document-actions">
-              <button type="button" className="secondary-button" onClick={() => void loadJob(String(job.id), String(job.cuenta_id ?? "")).catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo abrir el trabajo."))}>Abrir dashboard</button>
-              <button type="button" className="quiet-button" onClick={() => void recalculateJob(String(job.id), String(job.cuenta_id ?? ""))}>Recalcular</button>
+              <button type="button" className="secondary-button" onClick={() => void loadJob(String(job.id), String(job.cuenta_id ?? "")).catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo abrir el trabajo."))}>Ver conciliación</button>
+              <button type="button" className="quiet-button" disabled={job.originales_disponibles === false} onClick={() => void recalculateJob(String(job.id), String(job.cuenta_id ?? ""))}>Recalcular</button>
               <button type="button" className="danger-button" onClick={() => void discardOrDeleteJob(String(job.id), true)}>Eliminar</button>
             </span>
           </li>)}
@@ -774,6 +852,7 @@ export default function DirectReconciliationModule(props: Props) {
   }
 
   return <section className="direct-module">
+      {saveDialog}
     {apiError && <div className="notice error" role="alert">
       <span>{apiError}</span>
       {activeJobId && activeResult && <button type="button" className="quiet-button" disabled={saving} onClick={() => void saveToHistory()}>{saving ? "Guardando…" : "Reintentar guardar"}</button>}
@@ -859,9 +938,9 @@ export default function DirectReconciliationModule(props: Props) {
       <div><strong>Coincidencia única por terminación</strong><p>El documento identifica {accountLinkSuggestion.numero_completo} y coincide con {selectedAccount?.banco} {selectedAccount ? accountNumberLabel(selectedAccount) : `terminación ${accountLinkSuggestion.terminacion}`} en {selectedAccount?.moneda_codigo}. El vínculo no altera el análisis ni crea otra cuenta.</p></div>
       {props.role === "administrador" && <button type="button" className="secondary-button" onClick={() => void confirmAccountNumberLink()}>Confirmar vínculo</button>}
     </div>}
-
     {activeResult && <ReconciliationDashboard
       result={activeResult}
+        aiHelp={aiHelp}
       job={{ id: activeJobId, cuenta_id: activeJobAccountId, cuenta_seleccionada: selectedAccount, estado: stage === "clarifications" ? "requiere_aclaraciones" : stage === "complete" ? "preparado" : undefined, responsable_nombre: undefined, finalizado_en: undefined, actualizado_en: undefined }}
       companyName={props.companyName}
       countryCode={props.countryCode}
@@ -869,7 +948,7 @@ export default function DirectReconciliationModule(props: Props) {
       onBackToHistory={dashboardReturnState ? returnFromPreviousReconciliation : undefined}
       onBackLabel={dashboardReturnState ? "Volver a la conciliación" : undefined}
       saving={saving}
-      onSave={() => void saveToHistory()}
+      onSave={() => setSaveDialogOpen(true)}
       onDiscard={() => void discardOrDeleteJob()}
       onDownloadExcel={downloadWorkbook}
       onDownloadPdf={downloadPdf}

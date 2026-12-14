@@ -90,6 +90,74 @@ La aplicación ofrece inicio de sesión con correo y contraseña. No incluye reg
 
 El logo se importa directamente desde `backend/img/logo.jpg`; el archivo original no se modifica.
 
+## Despliegue con Docker Compose
+
+El despliegue usa la instancia existente de Supabase: no crea un contenedor de PostgreSQL
+ni ejecuta migraciones. Requiere Docker Engine con Compose v2 y un proyecto Supabase ya
+configurado con las migraciones necesarias.
+
+1. Copia `.env.example` como `.env` y sustituye todos los valores ficticios. Las variables
+   `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY` y `VITE_API_BASE_URL` son públicas
+   y se incorporan a la imagen durante la compilación. En Docker, deja
+   `VITE_API_BASE_URL` vacío para que el navegador use el mismo dominio.
+2. Mantén en `.env` únicamente del lado del backend las credenciales privadas:
+   `DJANGO_SECRET_KEY`, `SUPABASE_SERVICE_ROLE_KEY` y `POSTGRES_PASSWORD`, además del
+   resto de configuración de Django, Supabase y PostgreSQL. No las pongas en código ni
+   en argumentos `VITE_*`.
+3. Levanta la aplicación:
+
+   ```powershell
+   docker compose up -d --build
+   ```
+
+   La interfaz queda en [http://localhost:8080](http://localhost:8080) (cambia
+   `FRONTEND_PORT` si ese puerto está ocupado). Nginx sirve el frontend y reenvía
+   `/api/...` al backend sin quitar ni duplicar el prefijo; también conserva
+   `Authorization`. El límite de carga del proxy es 50 MiB y el backend permite hasta
+   10 MiB por libro, según las reglas existentes de importación.
+4. Consulta diagnósticos y detén/actualiza el despliegue:
+
+   ```powershell
+   docker compose ps
+   docker compose logs -f frontend backend
+   docker compose up -d --build
+   docker compose down
+   ```
+
+   El chequeo del backend usa `/api/v1/status/` y requiere que PostgreSQL de Supabase
+   esté accesible. La URL pública final debe apuntar al proxy Nginx, incluir el dominio
+   en `DJANGO_ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS` y `SUPABASE_AUTH_REDIRECT_URL`, y
+   usar HTTPS con un proxy TLS (por ejemplo, Caddy, Traefik o Nginx externo). Configura
+   en Supabase Auth la URL HTTPS exacta como origen y redirect permitido; nunca expongas
+   el puerto 8000 del backend.
+
+### Persistencia, historial y respaldo
+
+Los movimientos, conciliaciones, historial, usuarios y reportes registrados viven en
+Supabase/PostgreSQL y en el bucket privado `contared-documentos`. Los trabajos de
+conciliación directa y los archivos temporales de previsualización que Django conserva
+en disco viven en `/var/lib/contared/private_storage` dentro del volumen
+`contared_private_storage`. Los temporales tienen la caducidad existente de dos horas;
+el volumen evita perder trabajos al recrear el contenedor.
+
+Respalda el volumen desde el host antes de actualizarlo:
+
+```powershell
+docker compose run --rm -v ${PWD}:/backup backend tar czf /backup/contared-private-storage-$(Get-Date -Format yyyyMMdd-HHmmss).tgz -C /var/lib/contared/private_storage .
+```
+
+Para restaurar, detén Compose y extrae el archivo en el volumen con un contenedor
+temporal. Los objetos de Supabase y PostgreSQL necesitan respaldos propios desde
+Supabase; el volumen no contiene esos datos. Si existe almacenamiento local anterior,
+detén el backend, copia su contenido manteniendo la estructura
+`pais/empresa/usuario` al volumen y valida permisos antes de levantarlo:
+
+```powershell
+docker compose run --rm backend sh -c "mkdir -p /var/lib/contared/private_storage && test -w /var/lib/contared/private_storage"
+```
+
+No se ejecutaron migraciones de Supabase, despliegues ni push como parte de esta entrega.
+
 ## Backend
 
 ```powershell
@@ -237,3 +305,33 @@ Para desplegar la función, aplica manualmente `202610300004_eliminacion_definit
 
 - [Supabase: JSON Web Tokens](https://supabase.com/docs/guides/auth/jwts)
 - [Supabase: JWT Signing Keys](https://supabase.com/docs/guides/auth/signing-keys)
+
+
+## Asistente de conciliación con MiniMax (opcional)
+
+Configurá `MINIMAX_API_KEY` en `backend/.env` con la clave de **M Plan**, no la de pago por consumo. `MINIMAX_MODEL` es opcional (predeterminado `MiniMax-M3.1-Flash`; también se admiten `MiniMax-M4` y `MiniMax-M3`). Docker Compose carga el archivo privado del backend. En Coolify se configuran las mismas variables como secretos del servicio backend. Reiniciá el backend después de cambiarlas. Nunca crees variables `VITE_` para credenciales.
+
+Prueba sin datos contables: desde `backend`, ejecutá `.venv/Scripts/python.exe manage.py check_minimax`. Consume una consulta mínima, sin leer documentos ni imprimir la clave.
+
+La burbuja **¿Tenés dudas o querés aclarar algo?**, ubicada a la derecha del encabezado, abre el chat. Se puede preguntar por saldos, cheques o movimientos y continuar la conversación. Enviar una pregunta comparte con MiniMax contenido de los documentos de la conciliación abierta; la interfaz lo indica junto al campo. No se envía nada al abrir la burbuja. Las respuestas no modifican cálculos, asientos, cruces, cheques, originales, reportes ni resultados guardados.
+
+La configuración `backend/contared_api/ai_knowledge.json` se generó a partir de `PROMT ESTANDAR (1).docx` y de las etiquetas, columnas y fórmulas del formato de `Base de conociemientos.xlsx`. Registra los SHA-256 de ambos originales e incorpora doce reglas revisadas de conciliación. El ejemplo de julio no aporta saldos a trabajos nuevos. Las instrucciones posteriores del usuario (no igualar cheques con referencias distintas, no listar cobrados, primera página del PDF solo general) prevalecen sobre las simplificaciones del ejemplo. Es contexto de consulta, no entrenamiento de un modelo. Los archivos originales permanecen intactos, fuera de Git y de las imágenes Docker; el paquete de reglas se incluye en el backend. Para actualizarlo, revisar de nuevo las fuentes y regenerar la configuración antes de reiniciar el servicio.
+
+El servidor valida usuario, empresa, país y cuenta antes de leer los originales declarados del trabajo. Solo admite XLS/XLSX de hasta 10 MiB, hasta veinte archivos, 5.000 filas por hoja, 20.000 filas por consulta y 32 columnas. Comparte una selección por pregunta de hasta 180 filas por documento dentro de 110.000 caracteres, con archivo, hoja y fila. Prioriza referencias exactas, términos de la pregunta, encabezados y cierres; no interpreta un archivo ausente como vacío o saldo cero. Expone documentos que no pudieron leerse y límites de selección. Las fórmulas no se ejecutan ni se consideran saldos validados. Los importes, nombres y descripciones que figuren en las filas seleccionadas se comparten en este modo; la clave de API nunca forma parte del contexto. El modo anterior sin `modo_documentos: true` conserva solo el resumen anonimizado.
+
+Las referencias de evidencia generadas por MiniMax se validan contra las filas y reglas compartidas antes de mostrarlas. La conversación permanece treinta minutos en memoria, aislada por usuario, rol, empresa, país, trabajo y huella del resultado, documentos y conocimiento. Un cambio de trabajo reinicia el chat; cambiar la evidencia invalida el contexto anterior. No hay historial financiero en localStorage ni preguntas/archivos en logs. Las respuestas pueden ser equivocadas: deben revisarse con el respaldo, sin aplicarse automáticamente.
+
+Caché de respuestas de cinco minutos; límite de diez consultas por hora por usuario por proceso; una consulta simultánea por usuario y trabajo por proceso. En producción con múltiples workers/servidores, configurar un caché compartido para que límites, conversaciones y exclusión de consultas simultáneas sean globales. Sin reintentos automáticos de errores de conexión, autenticación o cuota. Si el proveedor devuelve un formato inválido, se permite una sola corrección de formato con límite de veinte segundos; las referencias siguen validándose contra la misma evidencia. Esta corrección consume una consulta adicional. Las listas permiten hasta treinta observaciones y sesenta y cuatro referencias verificadas por observación. Si existe `integracion_cheques`, se comparte ese listado ya calculado como fuente de pendientes, sin reconstruirlo a partir de cobros bancarios. La indisponibilidad de MiniMax no bloquea ContaRed.
+
+M Plan está orientado a uso individual interactivo; MiniMax recomienda pago por consumo para producción: https://platform.minimax.io/docs/m-plan/faq.
+
+
+### Cambios asistidos con revisión humana
+
+El chat puede proponer recalcular, corregir hoja/encabezados/columnas/formato de fecha o tomar un saldo de una celda numérica identificada como saldo. No acepta montos proporcionados por el modelo, exclusiones de movimientos, asientos, confirmaciones de cobro, cambios de cuenta ni cambios de período. Toda propuesta requiere evidencia compartida; las de lectura citan la fila de encabezados y las de saldo la fila de la celda.
+
+Solo administrador y auxiliar pueden previsualizar y confirmar sus propuestas. `Revisar antes y después` vuelve a ejecutar el motor con copias temporales, conserva los originales y muestra saldos, diferencias, conteos de pendientes/cruces, cambios de cruces y observaciones. `Confirmar y guardar nueva versión` requiere la huella de esa vista previa. Se verifican de nuevo permisos, cuenta activa, resultado y hashes de documentos; una propuesta vence a los veinte minutos. Confirmar no equivale a que la conciliación haya quedado resuelta.
+
+La confirmación guarda una versión nueva en el almacenamiento privado y en la tabla existente, con autor, propuesta, motivo, correcciones de lectura, vínculo a la versión anterior y fechas. La versión anterior no se sobrescribe. Las correcciones de lectura se conservan al recalcular después. Se usan bloqueo de archivo por propuesta y bloqueo transaccional de PostgreSQL por cuenta/período para evitar confirmaciones duplicadas; repetir una confirmación devuelve la misma versión. Un error de guardado revierte la transacción y elimina únicamente el directorio nuevo reservado para esa confirmación. No hay migraciones nuevas.
+
+Las pruebas usan archivos ficticios y PostgreSQL simulado; validan el flujo y el SQL emitido, pero no prueban triggers/RLS ni fallos distribuidos en una instancia PostgreSQL real. No se aplicaron propuestas a conciliaciones financieras reales durante el desarrollo. Los procesos locales iniciados con `--noreload` deben reiniciarse después de actualizar el backend.
