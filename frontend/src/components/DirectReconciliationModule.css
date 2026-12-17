@@ -383,3 +383,27 @@
 .finding-actions { display: flex; flex-wrap: wrap; gap: 12px; }
 .finding-preview-toggle { display: flex; align-items: center; gap: 10px; padding: 12px 0; font-weight: 600; }
 .finding-preview-toggle input { width: auto; }
+
+/* The save form has its own compact layout, independent of account selection. */
+.account-modal.save-reconciliation-dialog { width: min(520px, calc(100vw - 32px)); max-width: none; padding: 0; border: 1px solid #e3e7ed; border-radius: 18px; box-shadow: 0 24px 80px #17212b33; overflow: auto; }
+.save-reconciliation-dialog::backdrop { background: #17212b66; backdrop-filter: blur(2px); }
+.save-reconciliation-dialog form { display: block; margin: 0; }
+.save-reconciliation-heading { padding: 26px 28px 0; }
+.save-reconciliation-dialog .save-reconciliation-heading h2 { margin: 0; font-size: 23px; line-height: 1.25; letter-spacing: -.025em; }
+.save-reconciliation-heading p { margin: 10px 0 0; color: #667085; font-size: 14px; line-height: 1.5; }
+.save-reconciliation-body { display: grid; gap: 10px; padding: 24px 28px 26px; }
+.save-reconciliation-body label { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 14px; font-weight: 650; color: #263445; }
+.save-reconciliation-body label span { padding: 3px 8px; border-radius: 20px; background: #f0f2f5; color: #667085; font-size: 11px; font-weight: 500; }
+.save-reconciliation-body input { width: 100%; min-height: 46px; padding: 12px 14px; border: 1px solid #cfd6df; border-radius: 9px; font-size: 15px; line-height: 1.4; outline: none; }
+.save-reconciliation-body input:focus { border-color: #b51f28; box-shadow: 0 0 0 3px #b51f2819; }
+.save-reconciliation-body input::placeholder { color: #8993a2; }
+.save-reconciliation-body .save-reconciliation-hint { margin: 0; color: #667085; font-size: 13px; line-height: 1.55; }
+.save-reconciliation-body .notice { margin: 4px 0 0; }
+.save-reconciliation-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; padding: 18px 28px; border-top: 1px solid #e9ecf0; background: #fafbfc; }
+.save-reconciliation-actions button { min-height: 42px; padding: 11px 16px; font-size: 14px; }
+@media (max-width: 520px) {
+  .save-reconciliation-heading { padding: 22px 20px 0; }
+  .save-reconciliation-body { padding: 22px 20px; }
+  .save-reconciliation-actions { padding: 16px 20px; }
+  .save-reconciliation-actions button { flex: 1; }
+}

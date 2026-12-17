@@ -88,6 +88,20 @@ class ClientTests(SimpleTestCase):
             self.assertEqual(opener.return_value.open.call_args.kwargs["timeout"], 60)
             response.read.assert_called_once_with(1048577)
 
+    def test_empty_or_pasted_model_config_uses_the_supported_name(self):
+        for configured in (None, "", "   ", " MiniMax-M3.1-Flash ", '\"MiniMax-M3.1-Flash\"', "'MiniMax-M3.1-Flash'"):
+            with self.subTest(model=configured), override_settings(MINIMAX_MODEL=configured), patch("contared_api.minimax.build_opener") as opener:
+                response = MagicMock(); response.__enter__.return_value = response
+                response.read.return_value = json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode()
+                opener.return_value.open.return_value = response
+                self.assertEqual(minimax.complete([]), "OK")
+                self.assertEqual(json.loads(opener.return_value.open.call_args.args[0].data)["model"], "MiniMax-M3.1-Flash")
+
+    def test_unrecognized_model_still_does_not_call_provider(self):
+        with override_settings(MINIMAX_MODEL="unknown-expensive-model"), patch("contared_api.minimax.build_opener") as opener:
+            with self.assertRaises(minimax.MiniMaxError): minimax.complete([])
+            opener.assert_not_called()
+
     def test_provider_errors_are_sanitized(self):
         for status in (401, 402, 429, 500):
             with self.subTest(status=status), patch("contared_api.minimax.build_opener") as opener:

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import "./DirectReconciliationModule.css";
+import SaveReconciliationDialog from "./SaveReconciliationDialog";
 import ReconciliationAiHelp from "./ReconciliationAiHelp";
 import ReconciliationDashboard, { type SourceLocation, type SourceRow } from "./ReconciliationDashboard";
 import { JobDetailCache } from "./jobDetailCache";
@@ -845,20 +846,8 @@ export default function DirectReconciliationModule(props: Props) {
     onOpenSource={(filename) => void downloadSource(filename).catch((reason: unknown) => setApiError(reason instanceof Error ? reason.message : "No se pudo abrir el documento."))}
   /> : undefined;
 
-  const saveDialog = <dialog ref={saveDialogRef} className="account-modal" aria-labelledby="save-reconciliation-title" onCancel={(event) => { event.preventDefault(); if (!saving) setSaveDialogOpen(false); }}>
-    <form onSubmit={(event) => { event.preventDefault(); void saveToHistory(); }}>
-      <h2 id="save-reconciliation-title">Guardar conciliación</h2>
-      <label>Nombre de la conciliación (opcional)
-        <input autoFocus type="text" maxLength={120} value={reconciliationName} onChange={(event) => setReconciliationName(event.target.value)} placeholder="Nombre opcional" />
-      </label>
-      <p>Si lo dejás vacío, se identificará por banco, cuenta y período.</p>
-      {apiError && <p className="notice error" role="alert">{apiError}</p>}
-      <div className="document-actions">
-        <button type="button" className="quiet-button" disabled={saving} onClick={() => setSaveDialogOpen(false)}>Cancelar</button>
-        <button type="submit" className="primary-button" disabled={saving}>{saving ? "Guardando…" : "Guardar conciliación"}</button>
-      </div>
-    </form>
-  </dialog>;
+  const saveDialog = <SaveReconciliationDialog dialogRef={saveDialogRef} name={reconciliationName} saving={saving} error={apiError}
+    onNameChange={setReconciliationName} onCancel={() => setSaveDialogOpen(false)} onSave={() => void saveToHistory()} />;
 
   if (props.mode === "history") {
     return <section className="direct-module">

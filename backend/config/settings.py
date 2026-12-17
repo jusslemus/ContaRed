@@ -87,7 +87,7 @@ DIRECT_JOB_STORAGE = os.getenv("DIRECT_JOB_STORAGE", "local")
 DIRECT_JOB_STORAGE_BUCKET = os.getenv("DIRECT_JOB_STORAGE_BUCKET", "contared-documentos")
 
 MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
-MINIMAX_MODEL = os.getenv("MINIMAX_MODEL", "MiniMax-M3.1-Flash")
+MINIMAX_MODEL = os.getenv("MINIMAX_MODEL") or "MiniMax-M3.1-Flash"
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [

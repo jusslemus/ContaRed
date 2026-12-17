@@ -23,7 +23,12 @@ def complete(messages, *, timeout=60):
     key = getattr(settings, "MINIMAX_API_KEY", "").strip()
     if not key:
         raise MiniMaxError("MiniMax no está configurado en el servidor.")
-    model = getattr(settings, "MINIMAX_MODEL", "MiniMax-M3.1-Flash")
+    # Empty optional environment variables must use the default too. Some hosts
+    # preserve copied quotes/whitespace around values entered through their UI.
+    model = (getattr(settings, "MINIMAX_MODEL", "") or "").strip()
+    if len(model) >= 2 and model[0] == model[-1] and model[0] in ("'", '\"'):
+        model = model[1:-1].strip()
+    model = model or "MiniMax-M3.1-Flash"
     if model not in {"MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"}:
         raise MiniMaxError("El modelo de MiniMax configurado no está habilitado.")
     payload = {"model": model, "messages": messages, "max_completion_tokens": 4096}
