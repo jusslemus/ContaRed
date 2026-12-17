@@ -1,4 +1,4 @@
-"""Optional, read-only explanation of a server-owned reconciliation snapshot."""
+"""Evidence-backed explanation and reviewable recalculation proposals."""
 import hashlib
 import json
 import logging
@@ -39,6 +39,8 @@ Usá la evidencia de documento para señalar archivo, hoja y fila. Si contradice
 Para reglas generales citá reglas K; para hechos citá los IDs literales de IDS_DE_EVIDENCIA_VALIDOS. No uses D, B, C o F solos ni nombres de archivo como ID. Cada observación debe citar un ID existente. Si hay LISTADO_CHEQUES_DEL_SISTEMA, ese listado ya filtrado prevalece sobre inferencias de filas sueltas; no agregues cobrados ni anulados ni inventes otros pendientes.
 Si la persona solicita corregir o recalcular, podés incluir una propuesta opcional. Nunca la ejecutes ni afirmes que se aplicó: la persona debe revisar una vista previa y confirmar en ContaRed.
 Formato opcional propuesta: {"motivo":"por qué hace falta, con respaldo", "evidencias":["ID literal"], "cambios":[...]}.
+Para pagos agrupados, usá las evidencias G: el motor compara fecha, signo y suma exacta, puede reconocer hasta doce filas en el lado múltiple y deja por revisar las combinaciones no únicas. Explicá qué filas integran cada suma; un grupo con verificado=false es una posibilidad, nunca un cruce confirmado. Una referencia distinta no impide que varias partidas formen un lote, pero los cheques requieren verificar su número. Si el resultado guardado no contiene el grupo y la persona pide corregirlo, proponé recalcular con evidencia de sus filas; ContaRed hará el cálculo y mostrará la vista previa. Si ya está confirmado, explicalo sin proponer cambios innecesarios. No inventes una agrupación para eliminar diferencias.
+Un cobro de cheque solo en Banco se muestra en Cheques sin contraparte; está cobrado en Banco y falta su registro o identificación en libros. No lo llames cheque en circulación.
 Cambios permitidos:
 1) {"tipo":"recalcular"}: volver a ejecutar las reglas con los originales, sin editar importes.
 2) {"tipo":"corregir_lectura", "archivo":"nombre original", "hoja":"hoja", "fila_encabezados":1, "origen":"banco o libros", "mapping":{"fecha":"A","monto":"B","referencia":"C","saldo_origen":"D"}, "date_format":"%d/%m/%Y"}. Usá encabezados y columnas realmente presentes. Para banco también puede usarse salida/entrada en vez de monto. Citá el ID de la fila de encabezados. No inviertas importes manualmente.
@@ -96,11 +98,24 @@ def build_evidence(job):
                              "fecha": date, "monto": _amount(movement.get("monto")),
                              "referencia_anonima": reference_ids.get(reference),
                              "fila": origin.get("fila") if isinstance(origin.get("fila"), int) else movement.get("fila_origen") if isinstance(movement.get("fila_origen"), int) else None})
+    process = result.get("proceso_conciliacion") or {}
+    grouped = [dict(group, verificado=True) for group in process.get("agrupaciones_confirmadas", []) if group.get("verificado")]
+    grouped += [dict(group, verificado=False) for group in process.get("alternativas_ambiguas", []) if len(group.get("banco") or []) > 1 or len(group.get("contabilidad") or []) > 1]
+    for index, group in enumerate(grouped[:20]):
+        entry = {"id": f"G{index + 1}", "tipo": "agrupacion_de_movimientos", "verificado": group["verificado"]}
+        for side in ("banco", "contabilidad"):
+            movements = group.get(side) or []
+            amounts = [_amount(movement.get("monto")) for movement in movements]
+            entry[side] = {"cantidad": len(movements), "suma": str(sum((Decimal(value) for value in amounts), Decimal(0))) if amounts and all(value is not None for value in amounts) else None,
+                           "filas": [{"monto": _amount(movement.get("monto")), "fecha": str(movement.get("fecha") or "")[:10],
+                                      "fila": (movement.get("datos_originales") or {}).get("fila") or movement.get("fila_origen")}
+                                     for movement in movements[:12]], "seleccion_parcial": len(movements) > 12}
+        evidence.append(entry)
     period = str(job.get("periodo_sugerido") or (result.get("contexto_resultado") or {}).get("periodo") or "")
     currency = (result.get("contexto_resultado") or {}).get("moneda")
     return {"periodo": period if re.fullmatch(r"\d{4}-\d{2}", period) else None,
             "moneda": currency if currency in ("USD", "GTQ") else None,
-            "pendientes_totales": counts, "limite_muestra_por_lado": 30, "evidencias": evidence}
+            "agrupaciones_totales": len(grouped), "limite_agrupaciones": 20, "pendientes_totales": counts, "limite_muestra_por_lado": 30, "evidencias": evidence}
 
 
 class AnswerValidationError(minimax.MiniMaxError):

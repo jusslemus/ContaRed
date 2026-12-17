@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 export type ChangeProposal = { id: string; motivo: string; cambios: { tipo: string; archivo?: string; hoja?: string; fila?: number; columna?: string; fila_encabezados?: number; mapping?: Record<string, string | number>; date_format?: string; origen?: string }[] };
-type MatchChange = { referencia?: string; monto_banco?: string; monto_contabilidad?: string; archivo_banco?: string; fila_banco?: number; archivo_contabilidad?: string; fila_contabilidad?: number };
+type MatchChange = { referencia?: string; monto_banco?: string; monto_contabilidad?: string; archivo_banco?: string; fila_banco?: number | string; archivo_contabilidad?: string; fila_contabilidad?: number | string };
 type Preview = { movimientos_antes: Record<string, number>; movimientos_despues: Record<string, number>; cambios_cruces: { agregados: MatchChange[]; retirados: MatchChange[]; total_agregados: number; total_retirados: number }; moneda: string; antes: Record<string, string | null>; despues: Record<string, string | null>; huella_preview: string; diagnosticos: { codigo?: string; mensaje?: string }[]; confirmable: boolean };
 type Props = { proposal: ChangeProposal; apiBaseUrl: string; accessToken: string; companyId: string; countryCode: string; accountId: string; jobId: string; onApplied?: (jobId: string, accountId: string) => Promise<void> };
 const labels: Record<string, string> = { saldo_final_banco: "Saldo Banco", saldo_final_contabilidad: "Saldo Contabilidad", diferencia_original: "Diferencia original", diferencia_residual_pendiente: "Diferencia pendiente" };

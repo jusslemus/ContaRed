@@ -141,7 +141,7 @@ def _fresh(job_dir, job, record):
 def _movement_counts(result):
     process = result.get("proceso_conciliacion") or {}
     unmatched = process.get("movimientos_sin_contraparte") or {}
-    return {"cruces_confirmados": len(process.get("coincidencias_confirmadas") or []),
+    return {"cruces_confirmados": len(process.get("coincidencias_confirmadas") or []) + sum(bool(group.get("verificado")) for group in process.get("agrupaciones_confirmadas") or []),
             "pendientes_banco": len(unmatched.get("banco") or []),
             "pendientes_contabilidad": len(unmatched.get("contabilidad") or [])}
 
@@ -153,6 +153,18 @@ def _match_changes(before, after):
             bank, books = row.get("evidencia_banco") or {}, row.get("evidencia_contabilidad") or {}
             identity = json.dumps([bank.get("archivo"), bank.get("hoja"), bank.get("fila"), books.get("archivo"), books.get("hoja"), books.get("fila"), row.get("monto_banco"), row.get("monto_contabilidad")], default=str)
             rows[identity] = {"referencia": row.get("referencia"), "monto_banco": row.get("monto_banco"), "monto_contabilidad": row.get("monto_contabilidad"), "archivo_banco": bank.get("archivo"), "fila_banco": bank.get("fila"), "archivo_contabilidad": books.get("archivo"), "fila_contabilidad": books.get("fila")}
+        for group in (result.get("proceso_conciliacion") or {}).get("agrupaciones_confirmadas") or []:
+            if not group.get("verificado"): continue
+            sides = {}; identity = []
+            for side in ("banco", "contabilidad"):
+                movements = group.get(side) or []
+                sources = [{**(movement.get("datos_originales") or {}), "fila": (movement.get("datos_originales") or {}).get("fila") or movement.get("fila_origen")} for movement in movements]
+                amounts = [direct._parse_decimal(movement.get("monto")) for movement in movements]
+                sides[f"monto_{side}"] = str(sum(amounts)) if amounts and all(amount is not None for amount in amounts) else None
+                sides[f"archivo_{side}"] = " · ".join(str(source.get("archivo") or "Sin archivo") for source in sources)
+                sides[f"fila_{side}"] = ", ".join(str(source.get("fila") or "Sin fila") for source in sources)
+                identity.append([(source.get("archivo"), source.get("hoja"), source.get("fila"), movement.get("monto")) for source, movement in zip(sources, movements)])
+            rows["grupo:" + json.dumps(identity, default=str)] = {"referencia": f"Agrupación {len(group.get('banco') or [])} a {len(group.get('contabilidad') or [])}", **sides}
         return rows
     old, new = items(before), items(after)
     added, removed = [new[k] for k in new.keys() - old.keys()], [old[k] for k in old.keys() - new.keys()]

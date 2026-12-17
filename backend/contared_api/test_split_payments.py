@@ -80,3 +80,27 @@ class SplitPaymentTests(SimpleTestCase):
                          [row(str(i), "1.00", "Ingreso", i+3) for i in range(30)])["proceso_conciliacion"]
         self.assertFalse(process["agrupaciones_confirmadas"])
         self.assertTrue(process["alternativas_ambiguas"])
+
+    def test_minimax_receives_verified_group_and_preview_lists_all_six_sources(self):
+        from contared_api.ai_assistance import build_evidence, validate_answer
+        from contared_api.ai_changes import _movement_counts, _match_changes
+        import json
+        after = result(self.bank, self.books)
+        evidence = build_evidence({"resultado":after, "periodo_sugerido":"2026-12"})
+        group = next(item for item in evidence["evidencias"] if item["id"] == "G1")
+        self.assertTrue(group["verificado"])
+        self.assertEqual(group["contabilidad"]["cantidad"], 6)
+        self.assertEqual(Decimal(group["banco"]["suma"]), Decimal("800.50"))
+        self.assertEqual(Decimal(group["contabilidad"]["suma"]), Decimal("800.50"))
+        self.assertNotIn("Prueba.xlsx", json.dumps(group))
+        self.assertEqual(_movement_counts(after)["cruces_confirmados"], 1)
+        changes = _match_changes({}, after)
+        self.assertEqual(changes["total_agregados"], 1)
+        self.assertEqual(changes["agregados"][0]["fila_contabilidad"], "3, 4, 5, 6, 7, 8")
+        self.assertEqual(validate_answer(json.dumps({"resumen":"El lote tiene seis pagos.", "observaciones":[{"evidencias":["G1"],"explicacion":"Una fila bancaria contra seis contables.","revision_sugerida":""}]}), evidence)["observaciones"][0]["evidencias"], ["G1"])
+
+    def test_minimax_is_told_when_a_group_is_still_ambiguous(self):
+        from contared_api.ai_assistance import build_evidence
+        value = result(self.bank+[row("948", "800.50", "Otro lote", 16)], self.books)
+        group = next(item for item in build_evidence({"resultado":value})["evidencias"] if item["id"] == "G1")
+        self.assertFalse(group["verificado"])

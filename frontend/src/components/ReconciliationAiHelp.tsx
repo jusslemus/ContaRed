@@ -3,13 +3,14 @@ import { createPortal } from "react-dom";
 import AiChangeProposal, { type ChangeProposal } from "./AiChangeProposal";
 import "./ReconciliationAiHelp.css";
 
-type Evidence = { id: string; tipo: string; lado?: string; fecha?: string | null; monto?: string | null; fila?: number | null; codigo?: string; archivo?: string; hoja?: string; titulo?: string; ubicacion?: string; numero?: string };
+type Evidence = { id: string; tipo: string; lado?: string; fecha?: string | null; monto?: string | null; fila?: number | null; codigo?: string; archivo?: string; hoja?: string; titulo?: string; ubicacion?: string; numero?: string; verificado?: boolean; banco?: { cantidad: number; suma: string | null }; contabilidad?: { cantidad: number; suma: string | null } };
 type Answer = { propuesta?: ChangeProposal; propuesta_rechazada?: string; resumen: string; observaciones: { evidencias: string[]; explicacion: string; revision_sugerida: string }[]; evidencias: Evidence[]; conversacion_id: string; documentos_consultados?: { archivo: string | null; aviso?: string; seleccion_parcial?: boolean }[] };
 type Turn = { question: string; answer: Answer };
 type Props = { resultVersion: object; apiBaseUrl: string; accessToken: string; companyId: string; countryCode: string; accountId: string; jobId: string; canEdit?: boolean; onApplied?: (jobId: string, accountId: string) => Promise<void>; onOpenSource?: (filename: string) => void };
-const starters = ["¿Por qué hay diferencia?", "¿Qué cheques siguen pendientes?", "¿Qué documento debo revisar?"];
+const starters = ["¿Por qué hay diferencia?", "¿Qué cheques siguen pendientes?", "¿Qué documento debo revisar?", "Revisá los pagos agrupados y proponé recalcular si hace falta."];
 
 function EvidenceLabel({ evidence, onOpenSource }: { evidence: Evidence; onOpenSource?: Props["onOpenSource"] }) {
+  if (evidence.tipo === "agrupacion_de_movimientos") return <li><strong>{evidence.verificado ? "Agrupación confirmada" : "Agrupación por revisar"}</strong><span>Banco: {evidence.banco?.cantidad} movimiento(s), suma {evidence.banco?.suma ?? "no disponible"}. Contabilidad: {evidence.contabilidad?.cantidad} movimiento(s), suma {evidence.contabilidad?.suma ?? "no disponible"}.</span></li>;
   if (evidence.tipo === "cheque_pendiente_del_sistema") return <li><strong>Cheque {evidence.numero} · Importe {evidence.monto}</strong><span>{evidence.archivo || "Listado del sistema"}{evidence.hoja ? ` · ${evidence.hoja}` : ""}{evidence.fila ? ` · Fila ${evidence.fila}` : ""}</span></li>;
   if (evidence.tipo === "regla_conciliacion") return <li><strong>{evidence.titulo}</strong><span>{evidence.archivo} · {evidence.ubicacion}</span></li>;
   if (evidence.tipo === "fila_documento") return <li><strong>{evidence.archivo}</strong><span>{evidence.hoja} · Fila {evidence.fila}</span>{onOpenSource && evidence.archivo && <button type="button" onClick={() => onOpenSource(evidence.archivo!)}>Abrir documento</button>}</li>;
