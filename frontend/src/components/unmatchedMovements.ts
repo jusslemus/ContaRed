@@ -94,3 +94,30 @@ export function unmatchedMovements(result: Data): Record<"banco" | "contabilidad
   }
   return output;
 }
+
+// A bank cheque here is a recorded collection without a confirmed books partner;
+// it must never be added to the outstanding-cheque balance.
+export function isChequeMovement(movement: Data): boolean {
+  const description = String(movement.descripcion ?? "");
+  if (/\b(?:comisi[oó]n|iva|impuesto)\b/i.test(description)) return false;
+  const number = String(movement.numero_cheque ?? "").trim();
+  return Boolean(number && !/^0+$/.test(number))
+    || /^(CQ|CK|CH)$/i.test(String(movement.codigo_tt ?? "").trim())
+    || /\b(?:cheques?|chq|chk)\b/i.test(description);
+}
+
+export function unmatchedChequeMovements(result: Data, displayed: Data[] = []) {
+  const pending = unmatchedMovements(result);
+  const covered = new Set(displayed.map(row => {
+    const movement = row.movement ?? row.movimiento ?? row;
+    return sourceKey(movement, { ...(movement.datos_originales ?? {}), ...(row.evidence ?? row.evidencia ?? {}) });
+  }).filter(Boolean));
+  return Object.fromEntries((["banco", "contabilidad"] as const).map(side => [side,
+    pending[side].filter(row => isChequeMovement(row.movement)
+      && !covered.has(sourceKey(row.movement, row.evidence))).map(row => ({...row,
+        note: side === "banco"
+          ? "Cobro registrado en Banco; falta identificar su contraparte en Contabilidad. No es un cheque en circulación."
+          : row.note ?? "Movimiento de cheque sin cruce confirmado en Banco; requiere revisar su emisión y estado."
+      }))
+  ])) as Record<"banco" | "contabilidad", UnmatchedMovement[]>;
+}

@@ -775,7 +775,7 @@ def _dashboard_sections(result):
                 reference=reference,
             ))
 
-    proposals = propose_reconciliation(engine_bank, engine_books)
+    proposals = propose_reconciliation(engine_bank, engine_books, max_group_size=12, allow_date_groups=True)
     matches = []
     confirmed_groups = []
     ambiguities = []
@@ -830,15 +830,23 @@ def _dashboard_sections(result):
             })
             claimed_bank.add(bank_index)
             claimed_books.add(book_index)
-        elif proposal.rule == "reference_date_group":
+        elif proposal.rule in ("reference_date_group", "date_amount_group"):
             bank_indexes = [int(item.split(":", 1)[1]) for item in bank_ids]
             book_indexes = [int(item.split(":", 1)[1]) for item in book_ids]
-            group = {"criterio": "Referencia, fecha y suma exactas", "explicacion": proposal.explanation,
+            group = {"criterio": "Fecha, signo y suma exactas · agrupación única" if proposal.rule == "date_amount_group" else "Referencia, fecha y suma exactas", "explicacion": proposal.explanation,
                 "banco_indices": bank_indexes, "contabilidad_indices": book_indexes,
                 "banco_ids": list(bank_ids), "contabilidad_ids": list(book_ids),
                 "banco": [bank_movements[index] for index in bank_indexes],
                 "contabilidad": [book_movements[index] for index in book_indexes],
                 "verificado": True}
+            if proposal.rule == "date_amount_group" and any(
+                is_bank_cheque(movement) or movement.get("numero_cheque") or re.search(r"\b(?:cheques?|chq|chk)\b", str(movement.get("descripcion") or ""), re.I)
+                for movement in [*group["banco"], *group["contabilidad"]]
+            ):
+                group["verificado"] = False
+                group["explicacion"] = "Los cheques requieren identificar su número; una suma y una fecha no confirman el cobro."
+                ambiguities.append(group)
+                continue
             check_numbers = {cheque_reference(bank_movements[index], "banco") for index in bank_indexes if is_bank_cheque(bank_movements[index])}
             if check_numbers and ('' in check_numbers or any(cheque_reference(book_movements[index], "contabilidad") not in check_numbers for index in book_indexes)):
                 group["verificado"] = False

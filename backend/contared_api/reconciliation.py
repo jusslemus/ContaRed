@@ -2,7 +2,6 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
-from itertools import combinations
 from typing import Literal
 
 
@@ -11,6 +10,7 @@ Rule = Literal[
     "reference_amount",
     "amount_date",
     "reference_date_group",
+    "date_amount_group",
     "reference_amount_mismatch",
     "ambiguous",
     "unmatched",
@@ -41,6 +41,7 @@ class Proposal:
 def propose_reconciliation(
     bank_movements: list[Movement],
     book_movements: list[Movement],
+    *, max_group_size=MAX_GROUP_SIZE, allow_date_groups=False,
 ) -> list[Proposal]:
     movements = bank_movements + book_movements
     if any(movement.side != "bank" for movement in bank_movements):
@@ -48,7 +49,7 @@ def propose_reconciliation(
     if any(movement.side != "books" for movement in book_movements):
         raise ValueError("book_movements solo puede contener movimientos contables.")
     if len({movement.id for movement in movements}) != len(movements):
-        raise ValueError("Los identificadores de movimientos deben ser únicos.")
+        raise ValueError("Los identificadores de movimientos deben ser Ãºnicos.")
     if len({movement.account_id for movement in movements}) > 1:
         raise ValueError("Solo se pueden comparar movimientos de la misma cuenta.")
     if any(
@@ -80,7 +81,7 @@ def propose_reconciliation(
                         "ambiguous",
                         tuple(item.id for item in banks),
                         tuple(item.id for item in books),
-                        "Hay varios candidatos compatibles; requiere revisión manual.",
+                        "Hay varios candidatos compatibles; requiere revisiÃ³n manual.",
                     )
                 )
 
@@ -103,10 +104,10 @@ def propose_reconciliation(
         lambda bank, book: bank.amount == book.amount
         and bank.transaction_date == book.transaction_date,
         lambda bank, book: (
-            "Fecha y monto exactos; la referencia difiere o no está informada "
+            "Fecha y monto exactos; la referencia difiere o no estÃ¡ informada "
             f"(banco {bank.transaction_date.isoformat()}, "
             f"libros {book.transaction_date.isoformat()}). "
-            "El candidato es único en ambos lados."
+            "El candidato es Ãºnico en ambos lados."
         ),
         lambda movement: (movement.transaction_date, movement.amount),
     )
@@ -114,7 +115,7 @@ def propose_reconciliation(
     remaining_bank = [item for item in bank_movements if item.id not in claimed_bank]
     remaining_books = [item for item in book_movements if item.id not in claimed_books]
     for (bank_ids, book_ids), ambiguous in _group_components(
-        remaining_bank, remaining_books
+        remaining_bank, remaining_books, max_group_size=max_group_size
     ):
         claimed_bank.update(bank_ids)
         claimed_books.update(book_ids)
@@ -125,12 +126,25 @@ def propose_reconciliation(
                 book_ids,
                 (
                     "Hay varias agrupaciones posibles por referencia, fecha y monto; "
-                    "requiere revisión manual."
+                    "requiere revisiÃ³n manual."
                     if ambiguous
-                    else f"Referencia y fecha exactas; agrupación limitada a {MAX_GROUP_SIZE} partidas."
+                    else f"Referencia y fecha exactas; agrupaciÃ³n limitada a {max_group_size} partidas."
                 ),
             )
         )
+
+    if allow_date_groups:
+        remaining_bank = [item for item in bank_movements if item.id not in claimed_bank]
+        remaining_books = [item for item in book_movements if item.id not in claimed_books]
+        for (bank_ids, book_ids), ambiguous in _group_components(
+            remaining_bank, remaining_books, same_day_only=True, max_group_size=max_group_size
+        ):
+            claimed_bank.update(bank_ids); claimed_books.update(book_ids)
+            proposals.append(Proposal(
+                "ambiguous" if ambiguous else "date_amount_group", bank_ids, book_ids,
+                "Varias sumas posibles o límite de búsqueda alcanzado; requiere revisión."
+                if ambiguous else "Fecha, signo y suma exactos; agrupación única sin reutilizar movimientos."
+            ))
 
     consume_pairs(
         "reference_amount_mismatch",
@@ -211,10 +225,10 @@ def _pair_components(bank_movements, book_movements, predicate, candidate_key):
 
 def suggest_same_day_groups(bank_movements, book_movements):
     """Find reviewable one-to-many groups without requiring a shared reference."""
-    return _group_components(bank_movements, book_movements, same_day_only=True)
+    return _group_components(bank_movements, book_movements, same_day_only=True, max_group_size=12)
 
 
-def _group_components(bank_movements, book_movements, *, same_day_only=False):
+def _group_components(bank_movements, book_movements, *, same_day_only=False, max_group_size=MAX_GROUP_SIZE):
     bank_groups = defaultdict(list)
     book_groups = defaultdict(list)
     for movements, groups in ((bank_movements, bank_groups), (book_movements, book_groups)):
@@ -222,7 +236,7 @@ def _group_components(bank_movements, book_movements, *, same_day_only=False):
             if same_day_only and movement.amount != 0:
                 groups[(movement.transaction_date, movement.amount > 0)].append(movement)
             elif not same_day_only and movement.reference:
-                groups[(movement.reference, movement.transaction_date)].append(movement)
+                groups[(movement.reference, movement.transaction_date, movement.amount > 0)].append(movement)
 
     result = []
     for key in bank_groups.keys() & book_groups.keys():
@@ -236,26 +250,34 @@ def _group_components(bank_movements, book_movements, *, same_day_only=False):
             (books, banks, False),
         ):
             for singleton in singletons:
-                for size in range(2, min(MAX_GROUP_SIZE, len(grouped)) + 1):
-                    for group in combinations(grouped, size):
+                eligible = sorted((item for item in grouped if item.amount * singleton.amount > 0
+                                   and abs(item.amount) <= abs(singleton.amount)),
+                                  key=lambda item: (-abs(item.amount), item.id))
+                target = abs(singleton.amount)
+                suffix = [Decimal(0)] * (len(eligible) + 1)
+                for index in range(len(eligible) - 1, -1, -1):
+                    suffix[index] = suffix[index + 1] + abs(eligible[index].amount)
+                stack = [(0, target, ())]
+                while stack and not search_exceeded:
+                    first, remaining, selected = stack.pop()
+                    if len(selected) >= max_group_size or remaining > suffix[first]:
+                        continue
+                    for index in range(first, len(eligible)):
                         combinations_examined += 1
                         if combinations_examined > MAX_GROUP_CANDIDATES:
-                            search_exceeded = True
-                            break
-                        if sum((item.amount for item in group), Decimal("0")) != singleton.amount:
-                            continue
-                        group_ids = tuple(sorted(item.id for item in group))
-                        candidates.append(
-                            ((singleton.id,), group_ids)
-                            if bank_is_singleton
-                            else (group_ids, (singleton.id,))
-                        )
-                    if search_exceeded:
-                        break
-                if search_exceeded:
-                    break
-            if search_exceeded:
-                break
+                            search_exceeded = True; break
+                        item = eligible[index]; amount = abs(item.amount)
+                        if amount > remaining: continue
+                        ids = (*selected, item.id)
+                        if amount == remaining:
+                            if len(ids) >= 2:
+                                grouped_ids = tuple(sorted(ids))
+                                candidates.append(((singleton.id,), grouped_ids) if bank_is_singleton
+                                                  else (grouped_ids, (singleton.id,)))
+                        elif index + 1 < len(eligible) and len(ids) < max_group_size:
+                            stack.append((index + 1, remaining - amount, ids))
+                if search_exceeded: break
+            if search_exceeded: break
 
         if search_exceeded:
             result.append(

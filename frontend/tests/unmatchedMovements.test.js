@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 const source = readFileSync(new URL('../src/components/unmatchedMovements.ts', import.meta.url), 'utf8');
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } });
-const { unmatchedMovements } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
+const { unmatchedMovements, unmatchedChequeMovements, isChequeMovement } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 function row(id, side, line, amount = '-10.00', description = 'Movimiento de prueba') {
   return { movimiento_id: id, movimiento: { fecha: '2026-11-28', referencia: 'REF-' + line, descripcion: description, monto: amount, fila_origen: line, datos_originales: { archivo: side + '.xlsx', hoja: 'Datos' } }, evidencia: { archivo: side + '.xlsx', hoja: 'Datos', fila: line } };
 }
@@ -118,4 +118,36 @@ test('pending details preserve the original result and its signed amounts', () =
 });
 test('empty results show zero pending movements without synthetic records', () => {
   assert.deepEqual(unmatchedMovements({}), { banco: [], contabilidad: [] });
+});
+
+
+test('BAC paid cheque without books counterpart is visible as a cheque, never as outstanding', () => {
+  const bank = row('bank:0', 'bank', 15, '-400.00');
+  bank.movimiento.descripcion = 'PAGO CHEQUE No. 000011694';
+  bank.movimiento.referencia = '11694';
+  const value = base([bank], []);
+  const cheques = unmatchedChequeMovements(value);
+  assert.equal(cheques.banco.length, 1);
+  assert.match(cheques.banco[0].note, /No es un cheque en circulación/);
+  assert.equal(cheques.banco[0].movement.monto, '-400.00');
+});
+
+test('cheque codes and plural descriptions work in SV and commissions stay movements', () => {
+  assert.equal(isChequeMovement({ descripcion: 'CHEQUES COBRADOS POR CAMARA' }), true);
+  assert.equal(isChequeMovement({ codigo_tt: 'CK' }), true);
+  assert.equal(isChequeMovement({ descripcion: 'COMISIÓN POR CHEQUE RECHAZADO' }), false);
+  assert.equal(isChequeMovement({ descripcion: 'IVA POR TRANSFERENCIA' }), false);
+  assert.equal(isChequeMovement({ descripcion: 'Transferencia recibida', referencia: '11694' }), false);
+});
+
+test('confirmed cheque collection stays out of unmatched cheque lists', () => {
+  const bank = row('bank:0', 'bank', 15, '-400.00'); bank.movimiento.descripcion='PAGO CHEQUE 11694';
+  const value = base([bank], []);
+  value.proceso_conciliacion.coincidencias_confirmadas=[{ banco:bank.movimiento, evidencia_banco:bank.evidencia }];
+  assert.equal(unmatchedChequeMovements(value).banco.length, 0);
+});
+
+test('a cheque already shown with its source is not duplicated in the additional list', () => {
+  const book = row('books:0', 'books', 15, '-400.00'); book.movimiento.descripcion='CHEQUE 11694';
+  assert.equal(unmatchedChequeMovements(base([], [book]), [{ movement:book.movimiento, evidence:book.evidencia }]).contabilidad.length, 0);
 });

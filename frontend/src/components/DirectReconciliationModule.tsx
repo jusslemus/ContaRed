@@ -191,7 +191,7 @@ export default function DirectReconciliationModule(props: Props) {
   }, [detailScope, props.mode, props.cuentaId, props.bancoId]);
 
   useEffect(() => {
-    if (!apiBaseUrl || props.mode !== "new") return;
+    if (!apiBaseUrl || (props.mode !== "new" && !props.cuentaId)) return;
     let active = true;
     setAccountLoading(true);
     setAccountError("");
@@ -204,7 +204,7 @@ export default function DirectReconciliationModule(props: Props) {
           const params = new URLSearchParams({
             empresa_id: props.companyId,
             pais_codigo: props.countryCode,
-            active: "true",
+            ...(props.mode === "new" ? { active: "true" } : {}),
             page: String(page),
             page_size: "100",
           });
@@ -212,13 +212,13 @@ export default function DirectReconciliationModule(props: Props) {
           if (!response.ok) throw new Error(await responseError(response, `No se pudieron cargar las cuentas autorizadas (HTTP ${response.status}).`));
           const payload = await response.json() as { count?: number; results?: AccountOption[] };
           allAccounts.push(...(payload.results ?? []).filter((item) =>
-            !item.id.startsWith("catalogo:") && item.activa && item.banco_activo && Boolean(item.moneda_codigo)));
+            !item.id.startsWith("catalogo:") && (props.mode === "history" || (item.activa && item.banco_activo)) && Boolean(item.moneda_codigo)));
           count = payload.count ?? allAccounts.length;
           page += 1;
         } while (allAccounts.length < count && page <= 100);
         if (!active) return;
         setAccounts(allAccounts);
-        const requested = allAccounts.find((item) => item.id === props.initialAccountId);
+        const requested = allAccounts.find((item) => item.id === (props.cuentaId ?? props.initialAccountId));
         setSelectedAccount((current) => requested ?? current ?? null);
       } catch (error: unknown) {
         if (active) setAccountError(error instanceof Error ? error.message : "No se pudieron cargar las cuentas autorizadas.");
@@ -227,7 +227,7 @@ export default function DirectReconciliationModule(props: Props) {
       }
     })();
     return () => { active = false; };
-  }, [apiBaseUrl, props.mode, props.companyId, props.countryCode, props.session.access_token, props.initialAccountId, accountReload]);
+  }, [apiBaseUrl, props.mode, props.companyId, props.countryCode, props.session.access_token, props.initialAccountId, props.cuentaId, accountReload]);
 
   useEffect(() => {
     if (!apiBaseUrl || props.mode !== "history") return;
@@ -829,6 +829,13 @@ export default function DirectReconciliationModule(props: Props) {
     }
   }
 
+  const historyAccount = accounts.find(account => account.id === props.cuentaId)
+    ?? historyJobs.filter(job => String(job.cuenta_id) === props.cuentaId)
+      .map(job => job.cuenta_seleccionada as AccountOption | undefined).find(Boolean);
+  const historyAccountIdentity = historyAccount
+    ? [historyAccount.banco, historyAccount.alias, accountNumberLabel(historyAccount)].filter(Boolean).join(" · ")
+    : accountLoading ? "Identificando cuenta…" : "Identificación de la cuenta no disponible";
+
   const aiHelp = activeJobId && activeResult ? <ReconciliationAiHelp
     key={`${props.session.user.id}:${props.companyId}:${props.countryCode}:${props.role}:${activeJobId}`}
     resultVersion={activeResult} apiBaseUrl={apiBaseUrl} accessToken={props.session.access_token}
@@ -856,7 +863,7 @@ export default function DirectReconciliationModule(props: Props) {
   if (props.mode === "history") {
     return <section className="direct-module">
       {saveDialog}
-      <header><p className="eyebrow">CONCILIACIONES</p><h1>{props.cuentaId ? "Historial de la cuenta" : props.bancoId ? "Historial del banco" : "Historial de conciliaciones"}</h1>{props.cuentaId && <button type="button" className="primary-button" onClick={() => props.onNewReconciliation?.(props.cuentaId!)}>Nueva conciliación para esta cuenta</button>}{props.cuentaId && <button type="button" className="quiet-button" onClick={props.onBackToAccount}>Volver a la cuenta</button>}{props.bancoId && <button type="button" className="quiet-button" onClick={props.onBackToBank}>Volver al banco</button>}</header>
+      <header><p className="eyebrow">CONCILIACIONES</p><h1>{props.cuentaId ? `Historial de la cuenta${historyAccount?.alias ? ` · ${historyAccount.alias}` : ""}` : props.bancoId ? "Historial del banco" : "Historial de conciliaciones"}</h1>{props.cuentaId && <p className="history-account-identity">{historyAccountIdentity}</p>}{props.cuentaId && <button type="button" className="primary-button" onClick={() => props.onNewReconciliation?.(props.cuentaId!)}>Nueva conciliación para esta cuenta</button>}{props.cuentaId && <button type="button" className="quiet-button" onClick={props.onBackToAccount}>Volver a la cuenta</button>}{props.bancoId && <button type="button" className="quiet-button" onClick={props.onBackToBank}>Volver al banco</button>}</header>
       {apiError && <div className="notice error" role="alert"><span>{apiError}</span><button type="button" className="quiet-button" onClick={() => window.location.reload()}>Reintentar</button></div>}
       <input ref={closureReplaceInput} hidden type="file" accept=".xlsx,.xls" onChange={(event) => {
         const file = event.target.files?.[0];

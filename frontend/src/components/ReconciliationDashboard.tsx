@@ -1,4 +1,4 @@
-import { unmatchedMovements } from "./unmatchedMovements";
+import { unmatchedMovements, unmatchedChequeMovements } from "./unmatchedMovements";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
 type Props = {
@@ -357,14 +357,17 @@ function DetailCaseList({ entries, currency, onOpenSource }: { entries: DetailCa
   </div>;
 }
 
-function UnmatchedMovementList({ result, currency, onOpenSource, onReadSourceRow }: {
+function UnmatchedMovementList({ result, currency, onOpenSource, onReadSourceRow, chequesOnly = false, displayed = [] }: {
+  chequesOnly?: boolean; displayed?: DetailRow[];
   result: RowData; currency: string; onOpenSource?: Props["onOpenSource"]; onReadSourceRow?: Props["onReadSourceRow"];
 }) {
-  const pending = unmatchedMovements(result);
+  const pending = chequesOnly ? unmatchedChequeMovements(result, displayed) : unmatchedMovements(result);
   const count = pending.banco.length + pending.contabilidad.length;
-  return <section className="unmatched-section" aria-labelledby="unmatched-title">
-    <div className="unmatched-heading"><h4 id="unmatched-title">Movimientos sin conciliar ({count})</h4><span className={count ? "process-status process-status-review" : "process-status status-ready"}>{count ? "Pendientes de cruce" : "Sin pendientes"}</span></div>
-    <p className="empty-copy">Movimientos que no tienen un cruce confirmado entre Banco y Contabilidad.</p>
+  if (chequesOnly && !count) return null;
+  const titleId = chequesOnly ? "unmatched-cheques-title" : "unmatched-title";
+  return <section className="unmatched-section" aria-labelledby={titleId}>
+    <div className="unmatched-heading"><h4 id={titleId}>{chequesOnly ? "Cheques sin contraparte" : "Movimientos sin conciliar"} ({count})</h4><span className={count ? "process-status process-status-review" : "process-status status-ready"}>{count ? "Pendientes de cruce" : "Sin pendientes"}</span></div>
+    <p className="empty-copy">{chequesOnly ? "Cheques identificados por su concepto, número o código. Los cobros del banco se muestran separados de los cheques en circulación." : "Movimientos que no tienen un cruce confirmado entre Banco y Contabilidad."}</p>
     {!count ? <p className="empty-copy">No hay movimientos sin conciliar en este resultado.</p> : (["banco", "contabilidad"] as const).map((side) => <div className="unmatched-side" key={side}>
       <h5>{side === "banco" ? "Banco" : "Contabilidad"} ({pending[side].length})</h5>
       {!pending[side].length ? <p className="empty-copy">Sin movimientos pendientes en este lado.</p> : <div className="difference-table-scroll"><table className="difference-table unmatched-table">
@@ -589,9 +592,10 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
       </>}
       {(tab === "depositos" || tab === "cheques") && <>
         <FindingList result={result} currency={currency} filter={tab} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} onReview={onReviewFinding} />
+        {tab === "cheques" && <UnmatchedMovementList result={result} currency={currency} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} chequesOnly displayed={checks.flatMap(entry => entry.rows)} />}
         {tab === "cheques" && <p className="difference-note">{result.integracion_cheques
-          ? "El listado integra los cheques pendientes del mes y del corte anterior. Cada partida incluye su origen. Consultá los cobros en Movimientos."
-          : "Los cheques pendientes incluyen el corte histórico reconocido y los candidatos de este período. Consultá los cheques cobrados en Movimientos."}</p>}
+          ? "El listado integra los cheques pendientes del mes y del corte anterior. Cada partida incluye su origen. Los cobros bancarios sin cruce aparecen arriba como cheques sin contraparte."
+          : "Los cheques pendientes incluyen el corte histórico reconocido y los candidatos de este período. Los cobros bancarios sin cruce aparecen arriba como cheques sin contraparte."}</p>}
         {(tab === "depositos" && result.hallazgos_conciliacion?.length ? [] : reportGroups).map((kind) => {
           const entries = selectedCases.filter((entry) => entry.kind === kind);
           return <section key={kind} className="detail-report-group"><h4>{kind} ({entries.length}){entries.length > 0 && ` · Total listado ${formatReportTotal(reportTotalCents(entries))}`}</h4>
