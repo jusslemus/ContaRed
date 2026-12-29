@@ -1655,6 +1655,56 @@ def _apply_reviewed_cheque_exclusions(result):
                     break
 
 
+BANK_ONLY_DEPOSIT_COMMENT = "comentario_depositos_solo_banco"
+BANK_ONLY_DEPOSIT_COMMENT_MAX = 1000
+CHEQUE_INTEGRATION_NOTE = (
+    "El listado integra los cheques pendientes del mes y del corte anterior. "
+    "Cada partida incluye su origen. Los cobros bancarios sin cruce aparecen arriba como cheques sin contraparte."
+)
+CHEQUE_PENDING_NOTE = (
+    "Los cheques pendientes incluyen el corte histórico reconocido y los candidatos de este período. "
+    "Los cobros bancarios sin cruce aparecen arriba como cheques sin contraparte."
+)
+
+
+def _bank_only_deposits(result):
+    return [finding for finding in result.get("hallazgos_conciliacion") or []
+            if finding.get("tipo") == "deposito_solo_banco"]
+
+
+def _bank_only_deposit_comment(result):
+    text = result.get(BANK_ONLY_DEPOSIT_COMMENT)
+    return text.strip() if isinstance(text, str) else ""
+
+
+def _set_bank_only_deposit_comment(result, text, actor, now):
+    if not isinstance(text, str):
+        raise ValueError("El comentario debe ser texto de hasta 1,000 caracteres.")
+    cleaned = text.strip()
+    if len(cleaned) > BANK_ONLY_DEPOSIT_COMMENT_MAX:
+        raise ValueError("El comentario debe ser texto de hasta 1,000 caracteres.")
+    if cleaned:
+        result[BANK_ONLY_DEPOSIT_COMMENT] = cleaned
+        result["comentario_depositos_solo_banco_meta"] = {
+            "usuario_id": actor.get("user_id"),
+            "usuario_nombre": actor.get("user_name"),
+            "fecha": now,
+        }
+        return
+    result.pop(BANK_ONLY_DEPOSIT_COMMENT, None)
+    result.pop("comentario_depositos_solo_banco_meta", None)
+
+
+def _carry_bank_only_deposit_comment(previous, current):
+    text = _bank_only_deposit_comment(previous)
+    if not text:
+        return
+    current[BANK_ONLY_DEPOSIT_COMMENT] = text
+    meta = previous.get("comentario_depositos_solo_banco_meta")
+    if isinstance(meta, dict):
+        current["comentario_depositos_solo_banco_meta"] = dict(meta)
+
+
 def _reconciliation_adjustments(result):
     groups = [
         {"concepto": "Depósitos en circulación aplicados", "tipos": ("deposito_transito", "deposito_en_circulacion")},
@@ -2733,7 +2783,7 @@ class DirectReconciliationDetailView(APIView):
     def post(self, request, job_id):
         scope = _writer_access(request)
         job_dir = _job_path(scope, job_id)
-        if request.data.get("accion") == "ubicacion_cheque":
+        if request.data.get("accion") in ("ubicacion_cheque", "comentario_depositos_solo_banco"):
             job_dir, _ = _load_persisted_job(scope, job_id)
         if not job_dir.exists():
             raise NotFound("El trabajo de conciliación no existe.")
@@ -2773,6 +2823,39 @@ class DirectReconciliationDetailView(APIView):
                 raise DatabaseUnavailable() from exc
             except OSError as exc:
                 raise ValidationError({"detail": "No se pudo guardar la ubicación del cheque."}) from exc
+            return Response(_job_response(job_dir, job))
+
+        if action == "comentario_depositos_solo_banco":
+            metadata = job_dir / "metadata.json"
+            original_job = None
+            written = False
+            try:
+                with transaction.atomic(), connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [str(job_id)])
+                    job = _read_json(metadata)
+                    if not job.get("cuenta_id") or str(request.data.get("cuenta_id")) != str(job["cuenta_id"]):
+                        raise ValidationError({"cuenta_id": "El trabajo no pertenece a la cuenta solicitada."})
+                    original_job = json.loads(json.dumps(job, ensure_ascii=False))
+                    result = job.get("resultado") or {}
+                    try:
+                        _set_bank_only_deposit_comment(result, request.data.get("comentario", ""), scope, now)
+                    except ValueError as exc:
+                        raise ValidationError({"comentario": str(exc)}) from exc
+                    job["resultado"] = result
+                    job["actualizado_en"] = now
+                    cursor.execute("SELECT set_config('contared.actor_id', %s, true)", [scope["user_id"]])
+                    cursor.execute("""UPDATE contared.trabajos_conciliacion_directa
+                        SET resultado=%s::jsonb, actualizado_en=NOW()
+                        WHERE id=%s AND empresa_id=%s AND pais_codigo=%s AND cuenta_id=%s""",
+                        [json.dumps(result, ensure_ascii=False), job_id, scope["company_id"], scope["country_code"], job["cuenta_id"]])
+                    _write_json(metadata, job)
+                    written = True
+            except DatabaseError as exc:
+                if written:
+                    _write_json(metadata, original_job)
+                raise DatabaseUnavailable() from exc
+            except OSError as exc:
+                raise ValidationError({"detail": "No se pudo guardar el comentario."}) from exc
             return Response(_job_response(job_dir, job))
 
         if action == "vincular_numero":
@@ -3194,6 +3277,7 @@ class DirectReconciliationDetailView(APIView):
                 )
                 new_job["ajustes_lectura"] = job.get("ajustes_lectura", {})
                 cheque_custody.carry(job.get("resultado") or {}, resultado)
+                _carry_bank_only_deposit_comment(job.get("resultado") or {}, resultado)
                 new_job["resultado"] = resultado
                 new_job["estado"] = "preparado" if resultado["banco"] and resultado["libros"] and not resultado["diagnosticos"] else "requiere_aclaraciones"
                 new_job["vinculacion_cuenta"] = account_link
@@ -3449,10 +3533,22 @@ class DirectReconciliationReportView(APIView):
             ["Concepto", "Contabilidad", "Banco", "Observación"],
             ["Saldos finales", money(book_balance), money(bank_balance), Paragraph(f"Diferencia original de {money(summary.get('diferencia_original'))}.", small)],
         ]
+        deposit_comment = _bank_only_deposit_comment(result)
+        pending_bank_only = [finding for finding in _bank_only_deposits(result) if finding.get("estado") == "por_revisar"]
+        if deposit_comment:
+            deposits_observation = deposit_comment
+        elif pending_bank_only:
+            deposits_observation = f"Hay {len(pending_bank_only)} depósito(s) solo en banco por revisar."
+        elif shared.get("incluye_partidas_por_revisar"):
+            deposits_observation = "Comparación provisional; requiere revisión."
+        elif any(deposits.values()):
+            deposits_observation = "Importes aplicados por lado."
+        else:
+            deposits_observation = "Sin depósitos aplicados."
         if balanced_values:
             rows.extend([
                 [shared_groups[0]["concepto"], adjustment(deposits["contabilidad"]), adjustment(deposits["banco"]), Paragraph(
-                    "Comparación provisional; requiere revisión." if shared.get("incluye_partidas_por_revisar") else "Importes aplicados por lado." if any(deposits.values()) else "Sin depósitos aplicados.", small,
+                    escape(deposits_observation), small,
                 )],
                 ["Subtotal", money(book_subtotal), money(bank_subtotal), Paragraph("Saldos después de los depósitos aplicados.", small)],
                 ["Cheques en circulación", adjustment(checks["contabilidad"]), adjustment(checks["banco"]), Paragraph(
@@ -3505,6 +3601,12 @@ class DirectReconciliationReportView(APIView):
             ("TEXTCOLOR", (0, 2), (-1, 2), muted),
         ]))
         story.extend([Paragraph("Cuadro de conciliación", heading), Spacer(1, 6), balance_table])
+        if deposit_comment:
+            story.extend([
+                Spacer(1, 6),
+                Paragraph("Comentario · depósitos solo banco por revisar", card_label),
+                Paragraph(escape(deposit_comment), small),
+            ])
         if shared.get("cantidad_hallazgos_pendientes"):
             story.append(Paragraph("Comparación con partidas por revisar. Un saldo coincidente no confirma los cruces ni registra correcciones. Ver el detalle en las páginas siguientes.", small))
         story.extend([Spacer(1, 8), signatures])
@@ -3526,6 +3628,7 @@ class DirectReconciliationReportView(APIView):
             story.append(proposal_table)
         pending_cheques = cheque_custody.controls(result)
         if pending_cheques:
+            cheque_total = sum((abs(Decimal(str(item.get("importe") or 0))) for item in pending_cheques), Decimal("0.00"))
             rows = [["Cheque / referencia", "Importe", "Descripción / beneficiario", "Estado físico", "Origen"]]
             for item in pending_cheques:
                 movement, source = item["movimiento"], item["evidencia"]
@@ -3535,43 +3638,62 @@ class DirectReconciliationReportView(APIView):
                 rows.append([Paragraph(escape(str(item.get("numero") or "Sin número")), small),
                     money(abs(Decimal(str(item.get("importe") or 0)))), Paragraph(escape(str(description)), small),
                     Paragraph(escape(state), small), Paragraph(escape(origin), small)])
-            rows.append([Paragraph("Total cheques pendientes", small), money(sum((abs(Decimal(str(item.get("importe") or 0))) for item in pending_cheques), Decimal("0.00"))), "", "", ""])
+            rows.append([Paragraph("Total cheques pendientes", small), money(cheque_total), "", "", ""])
             cheque_table = Table(rows, colWidths=[1.1*inch, .85*inch, 2.05*inch, 1.2*inch, 2.1*inch], repeatRows=1)
             cheque_table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), red), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
                 ("GRID", (0,0), (-1,-1), .3, border), ("VALIGN", (0,0), (-1,-1), "TOP"),
                 ("TOPPADDING", (0,0), (-1,-1), 6), ("BOTTOMPADDING", (0,0), (-1,-1), 6)]))
-            story.extend([PageBreak(), Paragraph("Cheques pendientes de cobro al cierre", heading), Spacer(1, 6), cheque_table])
+            cheque_note = CHEQUE_INTEGRATION_NOTE if result.get("integracion_cheques") is not None else CHEQUE_PENDING_NOTE
+            story.extend([
+                PageBreak(),
+                Paragraph(escape(cheque_note), small),
+                Spacer(1, 6),
+                Paragraph(escape(f"Cheque en circulación ({len(pending_cheques)}) · Total listado {money(cheque_total)}"), heading),
+                Spacer(1, 6),
+                cheque_table,
+            ])
 
         findings = [finding for finding in result.get("hallazgos_conciliacion", [])
                     if not (finding["tipo"].startswith("cheque_") and finding["estado"] == "confirmado")]
-        if findings:
+        bank_only_findings = [finding for finding in findings if finding.get("tipo") == "deposito_solo_banco"]
+        other_findings = [finding for finding in findings if finding.get("tipo") != "deposito_solo_banco"]
+        def append_finding(finding):
+            finding_story = []
+            label = finding["tipo"].replace("_", " ").capitalize()
+            finding_story.append(Paragraph(escape(f"{label} · {finding['estado'].replace('_', ' ')}"), card_label))
+            finding_story.append(Paragraph(escape(finding["explicacion"]), small))
+            finding_story.append(Paragraph(escape(finding["accion_sugerida"]), small))
+            if finding.get("importe") is not None:
+                finding_story.append(Paragraph(escape(f"Efecto en {finding['lado_ajuste']}: {money(finding['importe'])}" + (" · Provisional" if finding["estado"] == "por_revisar" else "")), small))
+            rows = [["Lado / fecha", "Referencia", "Descripción / importe", "Archivo, hoja y fila"]]
+            for row in finding["filas"]:
+                movement, source = row["movimiento"], row["evidencia"]
+                original = movement.get("datos_originales") or {}
+                reference = movement.get("numero_documento") or movement.get("numero_cheque") or original.get("Referencia 2") or movement.get("referencia") or "Sin número"
+                rows.append([Paragraph(escape(f"{row['lado']} / {movement.get('fecha') or '-'}"), small),
+                    Paragraph(escape(str(reference)), small),
+                    Paragraph(escape(f"{movement.get('descripcion') or '-'} / {money(movement.get('monto'))}"), small),
+                    Paragraph(escape(f"{source.get('archivo') or '-'} / {source.get('hoja') or '-'} / fila {source.get('fila') or '-'}"), small)])
+            finding_table = Table(rows, colWidths=[1.2*inch, .8*inch, 3.1*inch, 2.2*inch], repeatRows=1)
+            finding_table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), red), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+                ("GRID", (0,0), (-1,-1), .3, border), ("VALIGN", (0,0), (-1,-1), "TOP"),
+                ("TOPPADDING", (0,0), (-1,-1), 6), ("BOTTOMPADDING", (0,0), (-1,-1), 6)]))
+            finding_story.extend([finding_table, Spacer(1, 12)])
+            if finding.get("revision"):
+                review = finding["revision"]
+                finding_story.append(Paragraph(escape(f"Revisión: {review.get('usuario_nombre') or 'Usuario'} / {review.get('fecha')} / {review.get('motivo')}"), small))
+            story.append(KeepTogether(finding_story))
+        if other_findings or bank_only_findings:
             story.extend([PageBreak(), Paragraph("Detalle de partidas y revisión", heading), Spacer(1, 6)])
-            for finding in findings:
-                finding_story = []
-                label = finding["tipo"].replace("_", " ").capitalize()
-                finding_story.append(Paragraph(escape(f"{label} · {finding['estado'].replace('_', ' ')}"), card_label))
-                finding_story.append(Paragraph(escape(finding["explicacion"]), small))
-                finding_story.append(Paragraph(escape(finding["accion_sugerida"]), small))
-                if finding.get("importe") is not None:
-                    finding_story.append(Paragraph(escape(f"Efecto en {finding['lado_ajuste']}: {money(finding['importe'])}" + (" · Provisional" if finding["estado"] == "por_revisar" else "")), small))
-                rows = [["Lado / fecha", "Referencia", "Descripción / importe", "Archivo, hoja y fila"]]
-                for row in finding["filas"]:
-                    movement, source = row["movimiento"], row["evidencia"]
-                    original = movement.get("datos_originales") or {}
-                    reference = movement.get("numero_documento") or movement.get("numero_cheque") or original.get("Referencia 2") or movement.get("referencia") or "Sin número"
-                    rows.append([Paragraph(escape(f"{row['lado']} / {movement.get('fecha') or '-'}"), small),
-                        Paragraph(escape(str(reference)), small),
-                        Paragraph(escape(f"{movement.get('descripcion') or '-'} / {money(movement.get('monto'))}"), small),
-                        Paragraph(escape(f"{source.get('archivo') or '-'} / {source.get('hoja') or '-'} / fila {source.get('fila') or '-'}"), small)])
-                finding_table = Table(rows, colWidths=[1.2*inch, .8*inch, 3.1*inch, 2.2*inch], repeatRows=1)
-                finding_table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), red), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
-                    ("GRID", (0,0), (-1,-1), .3, border), ("VALIGN", (0,0), (-1,-1), "TOP"),
-                    ("TOPPADDING", (0,0), (-1,-1), 6), ("BOTTOMPADDING", (0,0), (-1,-1), 6)]))
-                finding_story.extend([finding_table, Spacer(1, 12)])
-                if finding.get("revision"):
-                    review = finding["revision"]
-                    finding_story.append(Paragraph(escape(f"Revisión: {review.get('usuario_nombre') or 'Usuario'} / {review.get('fecha')} / {review.get('motivo')}"), small))
-                story.append(KeepTogether(finding_story))
+            for finding in other_findings:
+                append_finding(finding)
+            if bank_only_findings or deposit_comment:
+                story.extend([Paragraph("Depósitos solo banco por revisar", heading), Spacer(1, 6)])
+                if deposit_comment:
+                    story.append(Paragraph(escape(deposit_comment), small))
+                    story.append(Spacer(1, 8))
+                for finding in bank_only_findings:
+                    append_finding(finding)
 
         doc = SimpleDocTemplate(output, pagesize=letter, leftMargin=0.45*inch, rightMargin=0.45*inch,
                                 topMargin=0.4*inch, bottomMargin=0.45*inch, title="Resumen de conciliación")

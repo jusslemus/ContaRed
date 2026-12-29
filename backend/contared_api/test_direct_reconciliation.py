@@ -1591,7 +1591,13 @@ class DirectChequeCollectionRegressionTests(SimpleTestCase):
             tables.append([[cell.getPlainText() if hasattr(cell, "getPlainText") else cell for cell in row] for row in data])
             return RealTable(data, *args, **kwargs)
         output = BytesIO()
-        with patch("contared_api.direct_reconciliation.Table", side_effect=table):
+        from reportlab.platypus import Paragraph as RealParagraph
+        from contared_api.direct_reconciliation import CHEQUE_INTEGRATION_NOTE
+        paragraphs = []
+        def paragraph(text, *args, **kwargs):
+            paragraphs.append(str(text))
+            return RealParagraph(text, *args, **kwargs)
+        with patch("contared_api.direct_reconciliation.Table", side_effect=table), patch("contared_api.direct_reconciliation.Paragraph", side_effect=paragraph):
             DirectReconciliationReportView()._pdf_summary(output, {"company_id": "company", "country_code": "GT"}, {"pais_codigo": "GT", "periodo_sugerido": "2026-09", "estado": "preparado"}, result)
         self.assertTrue(output.getvalue().startswith(b"%PDF"))
         labels = lambda row: row[0].getPlainText() if hasattr(row[0], "getPlainText") else str(row[0])
@@ -1600,3 +1606,6 @@ class DirectChequeCollectionRegressionTests(SimpleTestCase):
         total = next(row for data in tables for row in data if labels(row) == "Total cheques pendientes")
         self.assertEqual(total[1], "Q75.00")
         self.assertFalse(any(labels(row) == "1001" for data in tables for row in data))
+        self.assertTrue(any(CHEQUE_INTEGRATION_NOTE in text for text in paragraphs))
+        self.assertTrue(any("Cheque en circulación (1) · Total listado Q75.00" in text for text in paragraphs))
+        self.assertFalse(any("Cheques pendientes de cobro al cierre" in text for text in paragraphs))

@@ -733,6 +733,28 @@ export default function DirectReconciliationModule(props: Props) {
     setActiveResult(result);
   }
 
+  async function saveBankOnlyComment(comment: string) {
+    if (!activeJobId || !activeJobAccountId || !apiBaseUrl || savingRef.current) throw new Error("Esperá a que termine la operación actual.");
+    const scope = detailScope;
+    const sequence = detailSequence.current;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/v1/conciliaciones-directas/trabajos/${activeJobId}/`, {
+        method: "POST", headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ empresa_id: props.companyId, pais_codigo: props.countryCode,
+          cuenta_id: activeJobAccountId, accion: "comentario_depositos_solo_banco", comentario: comment }),
+      });
+      const job = await jsonResponse(response, "No se pudo guardar el comentario.");
+      if (currentDetailScope.current !== scope || detailSequence.current !== sequence) return;
+      detailCache.current.clear();
+      setActiveResult(job.resultado as Record<string, any>);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }
+
   async function updateChequeLocation(chequeId: string, location: string) {
     if (!activeJobId || !activeJobAccountId || !apiBaseUrl || savingRef.current) throw new Error("Esperá a que termine la operación actual.");
     const scope = detailScope;
@@ -918,6 +940,7 @@ export default function DirectReconciliationModule(props: Props) {
         onConfirmObservation={confirmObservation}
         onReviewFinding={reviewFinding}
         onChequeLocation={updateChequeLocation}
+        onSaveBankOnlyComment={saveBankOnlyComment}
         onRefreshChequeLocations={refreshChequeLocations}
         onReplaceClosingFile={openClosingFileReplacement}
         onOpenPreviousReconciliation={(jobId, accountId) => void openPreviousReconciliation(jobId, accountId)}
@@ -1065,6 +1088,7 @@ export default function DirectReconciliationModule(props: Props) {
       onConfirmObservation={confirmObservation}
       onReviewFinding={reviewFinding}
       onChequeLocation={updateChequeLocation}
+      onSaveBankOnlyComment={saveBankOnlyComment}
       onRefreshChequeLocations={refreshChequeLocations}
       onReplaceClosingFile={openClosingFileReplacement}
       onOpenPreviousReconciliation={(jobId, accountId) => void openPreviousReconciliation(jobId, accountId)}

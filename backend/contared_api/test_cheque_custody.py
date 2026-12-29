@@ -202,3 +202,83 @@ class ChequeReportLocationTests(SimpleTestCase):
     def test_no_outstanding_cheques_does_not_block_reports(self):
         self.result["integracion_cheques"] = []
         self.assertEqual(self.report("pdf")[0].status_code, 200)
+
+
+class BankOnlyDepositCommentTests(SimpleTestCase):
+    def setUp(self):
+        from contared_api.direct_reconciliation import _difference_explanation
+        self.result = sample()
+        self.result["movimientos_banco"] = [{"referencia": "DEP-9", "monto": "40.00", "codigo_tt": "NC", "fecha": "2026-12-02",
+            "fila_origen": 8, "datos_originales": {"archivo": "Banco.xlsx", "hoja": "Datos"}}]
+        self.result["movimientos_libros"] = []
+        self.result["proceso_conciliacion"] = {
+            "version_motor": 2,
+            "movimientos_sin_contraparte": {
+                "banco": [{"id": "bank:0", "movimiento_id": "bank:0", "movimiento": self.result["movimientos_banco"][0],
+                           "evidencia": {"archivo": "Banco.xlsx", "hoja": "Datos", "fila": 8}}],
+                "contabilidad": [],
+            },
+            "coincidencias_confirmadas": [],
+            "alternativas_ambiguas": [],
+            "diferencias_importe": [],
+        }
+        _difference_explanation(self.result)
+        self.scope = {"user_id": str(uuid4()), "user_name": "Ana", "company_id": str(uuid4()), "country_code": "GT", "role": "auxiliar"}
+        self.account = str(uuid4())
+        self.job_id = uuid4()
+        self.job = {"id": str(self.job_id), "cuenta_id": self.account, "pais_codigo": "GT",
+                    "empresa_id": self.scope["company_id"], "estado": "preparado", "progreso": [],
+                    "archivos": [], "creado_en": "", "actualizado_en": "", "resultado": self.result}
+
+    def test_comment_persists_without_changing_totals_and_prints_in_summary_and_bank_only_section(self):
+        from reportlab.platypus import Paragraph as RealParagraph, Table as RealTable
+        from contared_api.direct_reconciliation import (
+            DirectReconciliationDetailView, DirectReconciliationReportView, _carry_bank_only_deposit_comment,
+        )
+        module = "contared_api.direct_reconciliation"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            metadata = root / "metadata.json"
+            metadata.write_text(json.dumps(self.job), encoding="utf-8")
+            with patch(f"{module}._access", return_value=self.scope), patch(f"{module}._job_path", return_value=root), patch(f"{module}._load_persisted_job", return_value=(root, self.job)), patch(f"{module}.transaction.atomic"), patch(f"{module}.connection"):
+                def post(account, comment):
+                    request = APIRequestFactory().post("/", {"accion": "comentario_depositos_solo_banco",
+                        "cuenta_id": account, "comentario": comment}, format="json")
+                    force_authenticate(request, user=SupabaseUser(self.scope["user_id"]))
+                    return DirectReconciliationDetailView.as_view()(request, job_id=self.job_id)
+                before = copy.deepcopy(self.result["resumen"])
+                self.assertEqual(post(str(uuid4()), "No corresponde a esta cuenta.").status_code, 400)
+                self.assertNotIn("comentario_depositos_solo_banco", json.loads(metadata.read_text(encoding="utf-8"))["resultado"])
+                self.assertEqual(post(self.account, "x" * 1001).status_code, 400)
+                response = post(self.account, "  Depósito de cliente por identificar.  ")
+                self.assertEqual(response.status_code, 200)
+                stored = json.loads(metadata.read_text(encoding="utf-8"))["resultado"]
+                self.assertEqual(stored["comentario_depositos_solo_banco"], "Depósito de cliente por identificar.")
+                self.assertEqual(stored["resumen"], before)
+                self.assertTrue(any(f["tipo"] == "deposito_solo_banco" for f in stored["hallazgos_conciliacion"]))
+                self.scope["role"] = "consulta"
+                self.assertEqual(post(self.account, "Otro texto").status_code, 403)
+                self.assertEqual(json.loads(metadata.read_text(encoding="utf-8"))["resultado"]["comentario_depositos_solo_banco"],
+                                 "Depósito de cliente por identificar.")
+        carried = {"hallazgos_conciliacion": []}
+        _carry_bank_only_deposit_comment(stored, carried)
+        self.assertEqual(carried["comentario_depositos_solo_banco"], "Depósito de cliente por identificar.")
+        paragraphs = []
+        def paragraph(text, *args, **kwargs):
+            paragraphs.append(str(text))
+            return RealParagraph(text, *args, **kwargs)
+        tables = []
+        def table(data, *args, **kwargs):
+            tables.append([[cell.getPlainText() if hasattr(cell, "getPlainText") else cell for cell in row] for row in data])
+            return RealTable(data, *args, **kwargs)
+        output = BytesIO()
+        with patch("contared_api.direct_reconciliation.Paragraph", side_effect=paragraph), patch("contared_api.direct_reconciliation.Table", side_effect=table):
+            DirectReconciliationReportView()._pdf_summary(output, {"company_id": "empresa", "country_code": "GT"},
+                {"pais_codigo": "GT", "periodo_sugerido": "2026-12", "estado": "preparado"}, stored)
+        self.assertTrue(output.getvalue().startswith(b"%PDF"))
+        self.assertGreaterEqual(sum("Depósito de cliente por identificar." in text for text in paragraphs), 2)
+        self.assertTrue(any("Comentario · depósitos solo banco por revisar" in text for text in paragraphs))
+        self.assertTrue(any("Depósitos solo banco por revisar" in text for text in paragraphs))
+        labels = lambda row: row[0].getPlainText() if hasattr(row[0], "getPlainText") else str(row[0])
+        deposit_row = next(row for data in tables for row in data if "circulación" in labels(row).casefold() or "contraparte" in labels(row).casefold() or labels(row).startswith("Depósitos"))
+        self.assertTrue(any("Depósito de cliente por identificar." in str(cell) for cell in deposit_row))
