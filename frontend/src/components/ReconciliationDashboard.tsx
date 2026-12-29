@@ -19,6 +19,7 @@ type Props = {
   canEdit?: boolean;
   onResolveClosingBalance?: (resolution: { tipo: "confirmar" | "manual"; saldo?: string; motivo?: string }) => Promise<void>;
   onConfirmObservation?: (index: number, code: string) => Promise<void>;
+  onChequeLocation?: (chequeId: string, location: string) => Promise<void>;
   onReviewFinding?: (review: { hallazgo_id: string; huella: string; resolucion: string; banco_id?: string; motivo: string }) => Promise<void>;
   onReplaceClosingFile?: (filename?: string) => void;
   onOpenPreviousReconciliation?: (jobId: string, accountId: string) => void;
@@ -333,20 +334,54 @@ function classifyDetail(result: RowData, countryCode: Props["countryCode"]) {
   return { cases, deposits, checks };
 }
 
-function DetailCaseList({ entries, currency, onOpenSource }: { entries: DetailCase[]; currency: string; onOpenSource?: Props["onOpenSource"] }) {
+function ChequeLocation({ control, countryCode, onChange }: { control: RowData; countryCode?: "GT" | "SV"; onChange?: Props["onChequeLocation"] }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+  const labels: Record<string, string> = { en_oficina: "En oficina", en_recepcion: "En recepción", entregado: "Entregado" };
+  const choices = countryCode === "SV" ? ["en_oficina", "en_recepcion", "entregado"] : ["en_oficina", "entregado"];
+  const value = control.ubicacion?.estado ?? "";
+  async function change(location: string) {
+    if (!onChange || saving) return;
+    setSaving(true); setError(""); setSaved(false);
+    try { await onChange(control.id, location); setSaved(true); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "No se pudo guardar. Volvé a intentarlo."); }
+    finally { setSaving(false); }
+  }
+  return <div className="cheque-location">
+    <span className="cheque-unpaid">No cobrado</span>
+    <span className="cheque-location-label">Ubicación física:</span>
+    {onChange ? <select className="cheque-location-select" aria-label={`Ubicación física del cheque ${control.numero ?? "sin número"}`}
+      value={value} disabled={saving} onChange={event => void change(event.target.value)}>
+      <option value="" disabled>Seleccionar ubicación</option>
+      {choices.map(choice => <option key={choice} value={choice}>{labels[choice]}</option>)}
+    </select> : <span>{labels[value] ?? "Sin registrar"}</span>}
+    {onChange && <span className="cheque-location-print">{labels[value] ?? "Sin registrar"}</span>}
+    <small className="cheque-location-feedback" role="status">{saving ? "Guardando…" : saved ? "Ubicación guardada" : control.ubicacion?.fecha ? `Actualizado: ${new Date(control.ubicacion.fecha).toLocaleString("es")}` : "Control físico manual"}</small>
+    {error && <small className="cheque-location-error" role="alert">{error}</small>}
+  </div>;
+}
+
+function DetailCaseList({ entries, currency, onOpenSource, result, countryCode, onChequeLocation }: { entries: DetailCase[]; currency: string; onOpenSource?: Props["onOpenSource"]; result?: RowData; countryCode?: "GT" | "SV"; onChequeLocation?: Props["onChequeLocation"] }) {
   return <div className="detail-cases">
     {entries.map((entry, index) => <article className="detail-case" key={index}>
       <div className="detail-case-title">
         <strong>{entry.kind}{entry.amount !== undefined && ` · ${formatMoney(entry.amount, currency)} (Banco menos Contabilidad)`}</strong>
         <span>{entry.status}</span>
       </div>
+      {entry.kind === "Cheque en circulación" && (() => {
+        const row = entry.rows[0];
+        const source = row?.evidence ?? {};
+        const control = result?.control_cheques_fisicos?.find((item: RowData) => item.evidencia.archivo === source.archivo && item.evidencia.hoja === source.hoja && String(item.evidencia.fila) === String(source.fila));
+        return control ? <ChequeLocation control={control} countryCode={countryCode} onChange={control.editable ? onChequeLocation : undefined} /> : <p className="empty-copy">No cobrado · Ubicación sin registrar</p>;
+      })()}
       {entry.note && <p className="empty-copy">{entry.note}</p>}
       <div className="difference-table-scroll"><table className="difference-table">
         <thead><tr><th>Origen</th><th>Fecha</th><th>Referencia / cheque</th><th>Descripción</th><th className="money">Importe</th><th>Evidencia</th></tr></thead>
         <tbody>{entry.rows.map(({ side, movement, evidence, followUp }, rowIndex) => <tr key={rowIndex}>
           <td>{side}</td><td>{movement.fecha ?? "—"}</td>
           <td>{movement.numero_cheque || movement.referencia || movement.numero_transaccion || "—"}</td>
-          <td>{movement.beneficiario || movement.descripcion || "—"}</td>
+          <td>{[...new Set([movement.beneficiario, movement.descripcion].filter(Boolean))].join(" · ") || "—"}</td>
           <td className="money">{formatMoney(movement.monto, currency)}</td>
           <td><Evidence evidence={evidence} movement={movement} onOpenSource={onOpenSource} />
             {followUp && <><small>{followUp.estado} · {followUp.fecha}</small><Evidence evidence={followUp.evidencia} onOpenSource={onOpenSource} label="Evidencia posterior" /></>}
@@ -447,12 +482,12 @@ function FindingList({ result, currency, filter, onOpenSource, onReadSourceRow, 
   return entries.length ? <section className="reconciliation-findings"><h4>Revisión de partidas ({entries.length})</h4><p>Estos casos muestran por qué hay diferencias. Los cruces propuestos necesitan comprobación.</p>{entries.map((finding: RowData) => <FindingCard key={finding.id} finding={finding} currency={currency} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} onReview={onReview} />)}</section> : null;
 }
 
-function ReconciliationDetail({ result, currency, countryCode, context, initialTab, onClose, onPrint, onOpenSource, onOpenPrevious, onReadSourceRow, onReviewFinding }: {
+function ReconciliationDetail({ result, currency, countryCode, context, initialTab, onClose, onPrint, onOpenSource, onOpenPrevious, onReadSourceRow, onReviewFinding, onChequeLocation }: {
   result: RowData; currency: string; countryCode: Props["countryCode"]; context: string;
   initialTab: DetailTab;
   onClose: () => void; onPrint?: Props["onPrint"]; onOpenSource?: Props["onOpenSource"];
   onOpenPrevious?: (jobId: string) => void; onReadSourceRow?: Props["onReadSourceRow"];
-  onReviewFinding?: Props["onReviewFinding"];
+  onReviewFinding?: Props["onReviewFinding"]; onChequeLocation?: Props["onChequeLocation"];
 }) {
   const [tab, setTab] = useState(initialTab);
   const [showProposed, setShowProposed] = useState(false);
@@ -586,7 +621,7 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
         const entries = cases.filter((entry) => entry.kind === kind);
         return entries.length > 0 && <details key={kind} className="detail-case-group">
           <summary>{kind} ({entries.length})</summary>
-          <DetailCaseList entries={entries} currency={currency} onOpenSource={onOpenSource} />
+          <DetailCaseList entries={entries} currency={currency} onOpenSource={onOpenSource} result={result} countryCode={countryCode} onChequeLocation={onChequeLocation} />
         </details>;
       }) : null}
       </>}
@@ -599,7 +634,7 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
         {(tab === "depositos" && result.hallazgos_conciliacion?.length ? [] : reportGroups).map((kind) => {
           const entries = selectedCases.filter((entry) => entry.kind === kind);
           return <section key={kind} className="detail-report-group"><h4>{kind} ({entries.length}){entries.length > 0 && ` · Total listado ${formatReportTotal(reportTotalCents(entries))}`}</h4>
-            {entries.length ? <DetailCaseList entries={entries} currency={currency} onOpenSource={onOpenSource} /> : <p className="empty-copy">Sin casos identificados.</p>}
+            {entries.length ? <DetailCaseList entries={entries} currency={currency} onOpenSource={onOpenSource} result={result} countryCode={countryCode} onChequeLocation={onChequeLocation} /> : <p className="empty-copy">Sin casos identificados.</p>}
           </section>;
         })}
       </>}
@@ -796,7 +831,7 @@ export default function ReconciliationDashboard({
   result, job, companyName, countryCode, saved = false, onBackToHistory, aiHelp,
   onBackLabel = "Volver al historial",
   onSave, onDiscard, onDownloadExcel, onDownloadPdf, onPrint, onRecalculate, onOpenSource, saving = false,
-  onOpenPreviousReconciliation, canEdit = false, onResolveClosingBalance, onReplaceClosingFile, onConfirmObservation, onReadSourceRow, onReviewFinding,
+  onOpenPreviousReconciliation, canEdit = false, onResolveClosingBalance, onReplaceClosingFile, onConfirmObservation, onReadSourceRow, onReviewFinding, onChequeLocation,
 }: Props) {
   const [tab, setTab] = useState<"resumen" | "proceso">("resumen");
   const [detailTab, setDetailTab] = useState<DetailTab | null>(null);
@@ -951,6 +986,7 @@ export default function ReconciliationDashboard({
           result={result} currency={currency} countryCode={countryCode}
           context={`${companyName} · ${heading} · ${period}`}
           initialTab={detailTab} onClose={() => setDetailTab(null)} onPrint={onPrint} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow}
+          onChequeLocation={canEdit ? onChequeLocation : undefined}
           onReviewFinding={canEdit ? onReviewFinding : undefined}
           onOpenPrevious={onOpenPreviousReconciliation && ((id) =>
             onOpenPreviousReconciliation(id, String(job?.cuenta_id ?? selectedAccount.id ?? "")))}

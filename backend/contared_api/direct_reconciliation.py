@@ -33,6 +33,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from contared_api import cheque_custody
 from contared_api.banking import CUENTAS_GT_CONFIRMADAS, CUENTAS_SV_CONFIRMADAS, scope_from_request
 from contared_api.imports import (
     MAX_COLUMNS, MAX_DATA_ROWS, _normalize_xls, _normalized_header,
@@ -2425,6 +2426,12 @@ def _job_response(job_dir, job, *, summary_only=False):
         # Older results included cleared cheques in the balance adjustment.
         # Rebuild the displayed breakdown from the saved movement evidence.
         _difference_explanation(result)
+    if not summary_only:
+        physical_controls = cheque_custody.controls(result)
+        if physical_controls:
+            result["control_cheques_fisicos"] = physical_controls
+        else:
+            result.pop("control_cheques_fisicos", None)
     result_context = result.get("contexto_resultado", {})
     if not isinstance(result_context, dict):
         result_context = {}
@@ -2726,12 +2733,47 @@ class DirectReconciliationDetailView(APIView):
     def post(self, request, job_id):
         scope = _writer_access(request)
         job_dir = _job_path(scope, job_id)
+        if request.data.get("accion") == "ubicacion_cheque":
+            job_dir, _ = _load_persisted_job(scope, job_id)
         if not job_dir.exists():
             raise NotFound("El trabajo de conciliación no existe.")
         job = _read_json(job_dir / "metadata.json")
         action = str(request.data.get("accion", "")).strip()
         from datetime import datetime, timezone
         now = datetime.now(timezone.utc).isoformat()
+
+        if action == "ubicacion_cheque":
+            metadata = job_dir / "metadata.json"
+            original_job = None
+            written = False
+            try:
+                with transaction.atomic(), connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [str(job_id)])
+                    job = _read_json(metadata)
+                    if not job.get("cuenta_id") or str(request.data.get("cuenta_id")) != str(job["cuenta_id"]):
+                        raise ValidationError({"cuenta_id": "El trabajo no pertenece a la cuenta solicitada."})
+                    original_job = json.loads(json.dumps(job, ensure_ascii=False))
+                    result = job.get("resultado") or {}
+                    try:
+                        cheque_custody.update(result, request.data.get("cheque_id"), request.data.get("ubicacion"), scope["country_code"], scope, now)
+                    except ValueError as exc:
+                        raise ValidationError({"ubicacion": str(exc)}) from exc
+                    job["resultado"] = result
+                    job["actualizado_en"] = now
+                    cursor.execute("SELECT set_config('contared.actor_id', %s, true)", [scope["user_id"]])
+                    cursor.execute("""UPDATE contared.trabajos_conciliacion_directa
+                        SET resultado=%s::jsonb, actualizado_en=NOW()
+                        WHERE id=%s AND empresa_id=%s AND pais_codigo=%s AND cuenta_id=%s""",
+                        [json.dumps(result, ensure_ascii=False), job_id, scope["company_id"], scope["country_code"], job["cuenta_id"]])
+                    _write_json(metadata, job)
+                    written = True
+            except DatabaseError as exc:
+                if written:
+                    _write_json(metadata, original_job)
+                raise DatabaseUnavailable() from exc
+            except OSError as exc:
+                raise ValidationError({"detail": "No se pudo guardar la ubicación del cheque."}) from exc
+            return Response(_job_response(job_dir, job))
 
         if action == "vincular_numero":
             if scope.get("role") != "administrador":
@@ -3151,6 +3193,7 @@ class DirectReconciliationDetailView(APIView):
                     resultado, scope, selected_account, current_job_id=new_id
                 )
                 new_job["ajustes_lectura"] = job.get("ajustes_lectura", {})
+                cheque_custody.carry(job.get("resultado") or {}, resultado)
                 new_job["resultado"] = resultado
                 new_job["estado"] = "preparado" if resultado["banco"] and resultado["libros"] and not resultado["diagnosticos"] else "requiere_aclaraciones"
                 new_job["vinculacion_cuenta"] = account_link
@@ -3472,16 +3515,19 @@ class DirectReconciliationReportView(APIView):
                 ("GRID", (0,0), (-1,-1), .3, border), ("ALIGN", (1,1), (-1,-1), "RIGHT"),
                 ("VALIGN", (0,0), (-1,-1), "TOP"), ("TOPPADDING", (0,0), (-1,-1), 8), ("BOTTOMPADDING", (0,0), (-1,-1), 8)]))
             story.append(proposal_table)
-        integration = result.get("integracion_cheques") or []
-        if integration:
-            rows = [["Cheque / referencia", "Importe", "Archivo, hoja y fila de origen"]]
-            for item in integration:
-                sources = [row.get("evidencia") or {} for row in item.get("filas", [])]
-                source_text = "; ".join(f"{source.get('archivo') or 'Archivo no disponible'} / {source.get('hoja') or '-'} / fila {source.get('fila') or '-'}" for source in sources)
-                rows.append([Paragraph(str(item.get("numero") or item.get("referencia") or "Sin número"), small),
-                             money(item.get("importe")), Paragraph(escape(display_text(source_text)), small)])
-            rows.append([Paragraph("Total cheques pendientes", small), money(sum((Decimal(item["importe"]) for item in integration), Decimal("0.00"))), ""])
-            cheque_table = Table(rows, colWidths=[1.6*inch, 1.2*inch, 4.5*inch], repeatRows=1)
+        pending_cheques = cheque_custody.controls(result)
+        if pending_cheques:
+            rows = [["Cheque / referencia", "Importe", "Descripción / beneficiario", "Estado / ubicación", "Origen"]]
+            for item in pending_cheques:
+                movement, source = item["movimiento"], item["evidencia"]
+                description = cheque_custody.description(movement)
+                state = cheque_custody.label(result, movement, source)
+                origin = "; ".join(f"{entry.get('archivo') or '-'} / {entry.get('hoja') or '-'} / fila {entry.get('fila') or '-'}" for entry in [source, *item["evidencias_adicionales"]])
+                rows.append([Paragraph(escape(str(item.get("numero") or "Sin número")), small),
+                    money(abs(Decimal(str(item.get("importe") or 0)))), Paragraph(escape(str(description)), small),
+                    Paragraph(escape(f"No cobrado · {state}"), small), Paragraph(escape(origin), small)])
+            rows.append([Paragraph("Total cheques pendientes", small), money(sum((abs(Decimal(str(item.get("importe") or 0))) for item in pending_cheques), Decimal("0.00"))), "", "", ""])
+            cheque_table = Table(rows, colWidths=[1.1*inch, .85*inch, 2.05*inch, 1.2*inch, 2.1*inch], repeatRows=1)
             cheque_table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), red), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
                 ("GRID", (0,0), (-1,-1), .3, border), ("VALIGN", (0,0), (-1,-1), "TOP"),
                 ("TOPPADDING", (0,0), (-1,-1), 6), ("BOTTOMPADDING", (0,0), (-1,-1), 6)]))
@@ -3912,43 +3958,18 @@ class DirectReconciliationReportView(APIView):
             deposits_sheet.cell(row, 1).number_format = 'dd/mm/yyyy'
             deposits_sheet.cell(row, 2).number_format = '@'
 
-        cheque_headers = ["Corte histórico", "Situación al corte", "Fecha", "Número de cheque", "Descripción/Beneficiario", "Monto", "Archivo histórico", "Hoja", "Fila", "Cobro identificado", "Evidencia cobro"]
+        cheque_headers = ["Origen", "Situación al corte", "Fecha", "Número de cheque", "Descripción / beneficiario", "Importe aplicado", "Archivo", "Hoja", "Fila", "Referencia", "Evidencia adicional", "Estado de cobro", "Ubicación física"]
         cheque_rows = []
-        integration = result.get("integracion_cheques")
-        if integration is not None:
-            cheque_headers = ["Origen", "Situación al corte", "Fecha", "Número de cheque", "Descripción / beneficiario", "Importe aplicado", "Archivo", "Hoja", "Fila", "Referencia", "Evidencia adicional"]
-            for item in integration:
-                primary, *other_rows = item["filas"]
-                movement = primary["movimiento"]
-                evidence = primary.get("evidencia") or {}
-                extra = [
-                    f"{row.get('archivo')} · {row.get('hoja')} · fila {row.get('fila')}"
-                    for entry in other_rows if (row := entry.get("evidencia"))
-                ]
-                cheque_rows.append([
-                    primary["lado"], "Pendiente de cobro" if item["numero"] else "Pendiente de identificación",
-                    excel_date(movement.get("fecha")), item["numero"], movement.get("descripcion"),
-                    Decimal(item["importe"]), evidence.get("archivo"), evidence.get("hoja"), evidence.get("fila"),
-                    item["referencia"], "\n".join(extra),
-                ])
-        for cut in result.get("cheques", []) if integration is None else []:
-            for record in cut.get("registros", []):
-                cobro = record.get("cobro_identificado", [])
-                if cobro or record.get("exclusion_revision"):
-                    continue
-                cobro_text = ""
-                evidence_text = ""
-                if cobro:
-                    cobro_text = f"{cobro[0].get('fecha')} / {cobro[0].get('monto')}"
-                    ev = cobro[0].get("evidencia", {})
-                    evidence_text = f"{ev.get('archivo')} · Hoja {ev.get('hoja')} · Fila {ev.get('fila')}"
-                cheque_rows.append([
-                    cut.get("periodo_corte"), record.get("estado_al_corte"), excel_date(record.get("fecha")),
-                    record.get("numero_documento"), record.get("descripcion"), _parse_decimal(record.get("monto")),
-                    cut.get("nombre"), record.get("hoja"), record.get("fila"), cobro_text, evidence_text,
-                ])
+        for item in cheque_custody.controls(result):
+            movement, source = item["movimiento"], item["evidencia"]
+            cheque_rows.append([
+                item.get("periodo_corte") or item["lado"], item.get("situacion_al_corte") or ("Pendiente de cobro" if item.get("numero") else "Pendiente de identificación"),
+                excel_date(movement.get("fecha")), item.get("numero"), cheque_custody.description(movement),
+                abs(Decimal(str(item.get("importe") or 0))), source.get("archivo"), source.get("hoja"), source.get("fila"),
+                movement.get("referencia"), "; ".join(f"{extra.get('archivo')} / {extra.get('hoja')} / fila {extra.get('fila')}" for extra in item["evidencias_adicionales"]), "No cobrado", cheque_custody.label(result, movement, source),
+            ])
         cheque_sheet = workbook.create_sheet("Cheques en circulación")
-        cheque_row = prepare_sheet(cheque_sheet, "Cheques en circulación", context_rows, cheque_headers, [14, 28, 12, 18, 38, 14, 30, 18, 10, 24, 42], cheque_rows)
+        cheque_row = prepare_sheet(cheque_sheet, "Cheques en circulación", context_rows, cheque_headers, [14, 28, 12, 18, 38, 14, 30, 18, 10, 24, 42, 18, 20], cheque_rows)
         for row in range(cheque_row + 1, cheque_row + len(cheque_rows) + 1):
             cheque_sheet.cell(row, 6).number_format = amount_format
             cheque_sheet.cell(row, 3).number_format = 'dd/mm/yyyy'

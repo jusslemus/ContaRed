@@ -192,6 +192,7 @@ def _run_preview(scope, job_dir, job, record):
             raise ValidationError({"detail": "La propuesta cambia el período. Corregí los documentos o iniciá otra conciliación."})
         direct._historical_difference_evidence(result, scope, account, current_job_id=job["id"])
         audit = {"propuesta_id": record["id"], "trabajo_anterior": str(job["id"]), "cambios": record["propuesta"], "usuario_id": scope["user_id"], "previsualizado_en": _now().isoformat()}
+        direct.cheque_custody.carry(job.get("resultado") or {}, result)
         result["correccion_asistida_ia"] = audit
         preview = {"resultado": result, "ajustes_lectura": overrides, "cuenta": account, "vinculacion": link}
         direct._write_json(stage / "preview.json", preview)

@@ -1,0 +1,146 @@
+import copy
+import json
+import tempfile
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from django.test import SimpleTestCase
+from openpyxl import load_workbook
+from rest_framework.test import APIRequestFactory, force_authenticate
+from contared_api import cheque_custody as custody
+from contared_api.authentication import SupabaseUser
+from contared_api.direct_reconciliation import DirectReconciliationDetailView, DirectReconciliationReportView
+
+
+def sample():
+    movement = {"fecha": "2026-12-01", "numero_cheque": "2530", "referencia": "2530", "descripcion": "Pago de horas extras", "beneficiario": "Justin", "monto": "-100.00"}
+    return {"resumen": {"saldo_final_banco": "500.00", "saldo_final_contabilidad": "400.00", "diferencia_original": "100.00"},
+            "contexto_resultado": {"periodo": "2026-12", "moneda": "USD"},
+            "integracion_cheques": [{"numero": "2530", "referencia": "2530", "importe": "100.00", "motivo": "Sin cobro", "filas": [{"id": "books:0", "lado": "Contabilidad", "movimiento": movement, "evidencia": {"archivo": "Libros.xlsx", "hoja": "Datos", "fila": 3}}]}]}
+
+
+class ChequeCustodyTests(SimpleTestCase):
+    def setUp(self):
+        self.result = sample()
+        self.key = custody.controls(self.result)[0]["id"]
+        self.actor = {"user_id": "usuario", "user_name": "Ana"}
+
+    def update(self, state, country="SV"):
+        custody.update(self.result, self.key, state, country, self.actor, "2026-12-17T10:00:00+00:00")
+
+    def test_sv_three_locations_and_gt_two(self):
+        for state in ("en_oficina", "en_recepcion", "entregado"):
+            self.update(state)
+        with self.assertRaises(ValueError): self.update("en_recepcion", "GT")
+        for state in ("en_oficina", "entregado"): self.update(state, "GT")
+
+    def test_delivered_stays_unpaid_and_does_not_change_money_or_matches(self):
+        before = copy.deepcopy(self.result)
+        self.update("entregado")
+        self.assertEqual(self.result["resumen"], before["resumen"])
+        self.assertEqual(self.result["integracion_cheques"], before["integracion_cheques"])
+        self.assertEqual(custody.controls(self.result)[0]["estado_cobro"], "No cobrado")
+        self.assertEqual(len(custody.controls(self.result)), 1)
+        self.assertEqual(self.result["historial_ubicaciones_cheques"][0]["usuario_nombre"], "Ana")
+
+    def test_unknown_or_cleared_cheque_cannot_receive_a_location(self):
+        with self.assertRaises(ValueError): custody.update(self.result, "inventado", "en_oficina", "GT", self.actor, "now")
+        self.result["integracion_cheques"] = []
+        with self.assertRaises(ValueError): self.update("entregado")
+
+    def test_unregistered_is_not_assumed_in_office(self):
+        entry = custody.controls(self.result)[0]
+        self.assertEqual(custody.label(self.result, entry["movimiento"], entry["evidencia"]), "Sin registrar")
+
+    def test_recalculation_preserves_only_the_same_source_and_amount(self):
+        self.update("en_recepcion")
+        recalculated = sample()
+        custody.carry(self.result, recalculated)
+        self.assertEqual(custody.controls(recalculated)[0]["ubicacion"]["estado"], "en_recepcion")
+        changed = sample()
+        changed["integracion_cheques"][0]["filas"][0]["movimiento"]["monto"] = "-200.00"
+        custody.carry(self.result, changed)
+        self.assertEqual(changed["ubicaciones_cheques"], {})
+        self.assertEqual(len(changed["historial_ubicaciones_cheques"]), 1)
+
+    def test_historical_cleared_and_cancelled_never_become_custody_candidates(self):
+        pending = {"numero_documento": "100", "monto": "25.00", "descripcion": "Cheque", "hoja": "Datos", "fila": 2}
+        result = {"cheques": [{"nombre": "Corte.xlsx", "registros": [pending, {**pending, "fila": 3, "cobro_identificado": [{}]}, {**pending, "fila": 4, "exclusion_revision": True}]}]}
+        self.assertEqual(len(custody.controls(result)), 1)
+        self.assertEqual(custody.controls(result)[0]["numero"], "100")
+
+    def test_bank_only_payment_is_not_an_outstanding_cheque(self):
+        self.assertEqual(custody.controls({"proceso_conciliacion": {"movimientos_sin_contraparte": {"banco": [{"movimiento": {"numero_cheque": "2530", "monto": "-100"}}]}}}), [])
+
+    def test_resolved_or_reviewed_pending_rows_do_not_reappear_in_reports(self):
+        movement = sample()["integracion_cheques"][0]["filas"][0]
+        row = {**movement, "movimiento_id": "books:0"}
+        for extra in ({"movimientos_revisados_ids": ["books:0"]}, {"proceso_conciliacion": {"agrupaciones_confirmadas": [{"verificado": True, "contabilidad_ids": ["books:0"]}]}}):
+            result = {"proceso_conciliacion": {"movimientos_sin_contraparte": {"contabilidad": [row]}}}
+            if "proceso_conciliacion" in extra:
+                result["proceso_conciliacion"].update(extra["proceso_conciliacion"])
+            else:
+                result.update(extra)
+            self.assertEqual(custody.controls(result), [])
+
+    def test_missing_evidence_still_prints_but_cannot_be_edited(self):
+        self.result["integracion_cheques"][0]["filas"][0]["evidencia"] = {}
+        entry = custody.controls(self.result)[0]
+        self.assertFalse(entry["editable"])
+        with self.assertRaises(ValueError): custody.update(self.result, entry["id"], "en_oficina", "GT", self.actor, "now")
+
+    def test_excel_and_pdf_include_payee_custody_and_unpaid_status(self):
+        self.update("en_oficina")
+        view = DirectReconciliationReportView()
+        scope = {"company_id": "empresa", "country_code": "SV"}
+        job = {"pais_codigo": "SV", "periodo_sugerido": "2026-12", "estado": "preparado"}
+        workbook = load_workbook(view._xlsx(scope, job, self.result))
+        values = [[cell.value for cell in row] for row in workbook["Cheques en circulación"]]
+        cheque = next(row for row in values if "2530" in row)
+        self.assertTrue(any("Justin · Pago de horas extras" in str(cell) for cell in cheque))
+        self.assertIn("No cobrado", cheque)
+        self.assertIn("En oficina", cheque)
+        from reportlab.platypus import Table
+        tables = []
+        def capture(data, *args, **kwargs):
+            tables.extend([[cell.getPlainText() if hasattr(cell, "getPlainText") else cell for cell in row] for row in data])
+            return Table(data, *args, **kwargs)
+        output = BytesIO()
+        with patch("contared_api.direct_reconciliation.Table", side_effect=capture):
+            view._pdf_summary(output, scope, job, self.result)
+        self.assertTrue(output.getvalue().startswith(b"%PDF"))
+        cheque = next(row for row in tables if row[0] == "2530")
+        self.assertTrue(any("Justin · Pago de horas extras" in str(cell) for cell in cheque))
+        self.assertIn("No cobrado · En oficina", cheque)
+
+
+class ChequeCustodyEndpointTests(SimpleTestCase):
+    def test_persists_in_saved_result_with_account_scope_and_audit(self):
+        module = "contared_api.direct_reconciliation"
+        scope = {"user_id": str(uuid4()), "user_name": "Ana", "company_id": str(uuid4()), "country_code": "SV", "role": "auxiliar"}
+        account = str(uuid4()); job_id = uuid4()
+        result = sample(); key = custody.controls(result)[0]["id"]
+        job = {"id": str(job_id), "cuenta_id": account, "pais_codigo": "SV", "empresa_id": scope["company_id"], "estado": "finalizado_con_pendientes", "progreso": [], "archivos": [], "creado_en": "", "actualizado_en": "", "resultado": result}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); metadata = root / "metadata.json"
+            metadata.write_text(json.dumps(job), encoding="utf-8")
+            with patch(f"{module}._access", return_value=scope), patch(f"{module}._job_path", return_value=root), patch(f"{module}._load_persisted_job", return_value=(root, job)), patch(f"{module}.transaction.atomic"), patch(f"{module}.connection") as database:
+                def submit(account_id, state="en_recepcion"):
+                    request = APIRequestFactory().post("/", {"accion": "ubicacion_cheque", "cuenta_id": account_id, "cheque_id": key, "ubicacion": state}, format="json")
+                    force_authenticate(request, user=SupabaseUser(scope["user_id"]))
+                    return DirectReconciliationDetailView.as_view()(request, job_id=job_id)
+                self.assertEqual(submit(str(uuid4())).status_code, 400)
+                self.assertEqual(json.loads(metadata.read_text(encoding="utf-8"))["resultado"], result)
+                response = submit(account)
+                self.assertEqual(response.status_code, 200)
+                stored = json.loads(metadata.read_text(encoding="utf-8"))["resultado"]
+                self.assertEqual(stored["ubicaciones_cheques"][key]["estado"], "en_recepcion")
+                self.assertEqual(stored["resumen"], result["resumen"])
+                calls = database.cursor.return_value.__enter__.return_value.execute.call_args_list
+                update = next(call for call in calls if "UPDATE contared.trabajos" in call.args[0])
+                self.assertEqual(update.args[1][-3:], [scope["company_id"], "SV", account])
+                scope["role"] = "lector"
+                self.assertEqual(submit(account, "entregado").status_code, 403)
+                self.assertEqual(json.loads(metadata.read_text(encoding="utf-8"))["resultado"], stored)

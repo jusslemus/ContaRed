@@ -407,3 +407,19 @@
   .save-reconciliation-actions { padding: 16px 20px; }
   .save-reconciliation-actions button { flex: 1; }
 }
+
+/* Physical custody is manual; it never changes the financial collection status. */
+.cheque-location { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; padding: .8rem 0; }
+.cheque-unpaid { padding: .3rem .65rem; border-radius: 999px; background: #fff7e5; color: #855600; font-size: .8rem; font-weight: 600; }
+.cheque-location-select { min-width: 190px; padding: .6rem 2rem .6rem .8rem; border: 1px solid #d6dce5; border-radius: 9px; color: #172337; background-color: white; font: inherit; cursor: pointer; }
+.cheque-location-select:focus-visible { outline: 2px solid #b51c24; outline-offset: 2px; }
+.cheque-location-select:disabled { opacity: .6; cursor: wait; }
+.cheque-location-feedback { color: #64748b; }
+.cheque-location-error { color: #b51c24; width: 100%; }
+.cheque-location-print { display: none; }
+@media print {
+  .cheque-location-select, .cheque-location-feedback, .cheque-location-error { display: none !important; }
+  .cheque-location-print { display: inline !important; }
+  .cheque-unpaid { background: transparent; color: #111; }
+  .cheque-location { break-inside: avoid; }
+}
