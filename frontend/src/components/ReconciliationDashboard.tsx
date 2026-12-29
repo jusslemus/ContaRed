@@ -1,3 +1,4 @@
+import { findChequeControl } from "./chequeCustody";
 import { unmatchedMovements, unmatchedChequeMovements } from "./unmatchedMovements";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
@@ -19,6 +20,7 @@ type Props = {
   canEdit?: boolean;
   onResolveClosingBalance?: (resolution: { tipo: "confirmar" | "manual"; saldo?: string; motivo?: string }) => Promise<void>;
   onConfirmObservation?: (index: number, code: string) => Promise<void>;
+  onRefreshChequeLocations?: () => Promise<void>;
   onChequeLocation?: (chequeId: string, location: string) => Promise<void>;
   onReviewFinding?: (review: { hallazgo_id: string; huella: string; resolucion: string; banco_id?: string; motivo: string }) => Promise<void>;
   onReplaceClosingFile?: (filename?: string) => void;
@@ -372,7 +374,7 @@ function DetailCaseList({ entries, currency, onOpenSource, result, countryCode, 
       {entry.kind === "Cheque en circulación" && (() => {
         const row = entry.rows[0];
         const source = row?.evidence ?? {};
-        const control = result?.control_cheques_fisicos?.find((item: RowData) => item.evidencia.archivo === source.archivo && item.evidencia.hoja === source.hoja && String(item.evidencia.fila) === String(source.fila));
+        const control = row ? findChequeControl(result, row.movement, source) : undefined;
         return control ? <ChequeLocation control={control} countryCode={countryCode} onChange={control.editable ? onChequeLocation : undefined} /> : <p className="empty-copy">No cobrado · Ubicación sin registrar</p>;
       })()}
       {entry.note && <p className="empty-copy">{entry.note}</p>}
@@ -482,16 +484,20 @@ function FindingList({ result, currency, filter, onOpenSource, onReadSourceRow, 
   return entries.length ? <section className="reconciliation-findings"><h4>Revisión de partidas ({entries.length})</h4><p>Estos casos muestran por qué hay diferencias. Los cruces propuestos necesitan comprobación.</p>{entries.map((finding: RowData) => <FindingCard key={finding.id} finding={finding} currency={currency} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} onReview={onReview} />)}</section> : null;
 }
 
-function ReconciliationDetail({ result, currency, countryCode, context, initialTab, onClose, onPrint, onOpenSource, onOpenPrevious, onReadSourceRow, onReviewFinding, onChequeLocation }: {
+function ReconciliationDetail({ result, currency, countryCode, context, initialTab, onClose, onPrint, onOpenSource, onOpenPrevious, onReadSourceRow, onReviewFinding, onChequeLocation, onRefreshChequeLocations }: {
   result: RowData; currency: string; countryCode: Props["countryCode"]; context: string;
   initialTab: DetailTab;
   onClose: () => void; onPrint?: Props["onPrint"]; onOpenSource?: Props["onOpenSource"];
   onOpenPrevious?: (jobId: string) => void; onReadSourceRow?: Props["onReadSourceRow"];
   onReviewFinding?: Props["onReviewFinding"]; onChequeLocation?: Props["onChequeLocation"];
+  onRefreshChequeLocations?: Props["onRefreshChequeLocations"];
 }) {
   const [tab, setTab] = useState(initialTab);
   const [showProposed, setShowProposed] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
+  const locationRefreshAttempted = useRef(false);
+  const [locationsLoading, setLocationsLoading] = useState(false);
+  const [locationsError, setLocationsError] = useState("");
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
@@ -529,6 +535,22 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
   const unexplainedCents = Math.round(Number(summary.diferencia_original) * 100) - explainedCents;
   const explained = applied.filter((item: RowData) => item.tipo !== "cheque_historico_cobrado");
   const pendingChecks = checks.filter((entry) => entry.kind === "Cheque en circulación");
+  const missingLocations = pendingChecks.some(entry => {
+    const row = entry.rows[0];
+    return row && !findChequeControl(result, row.movement, row.evidence);
+  });
+  async function refreshLocations() {
+    if (!onRefreshChequeLocations || locationsLoading) return;
+    locationRefreshAttempted.current = true;
+    setLocationsLoading(true); setLocationsError("");
+    try { await onRefreshChequeLocations(); }
+    catch (reason) { setLocationsError(reason instanceof Error ? reason.message : "No se pudieron cargar las ubicaciones."); }
+    finally { setLocationsLoading(false); }
+  }
+  useEffect(() => {
+    if (tab === "cheques" && missingLocations && onRefreshChequeLocations && !locationRefreshAttempted.current) void refreshLocations();
+  }, [tab, missingLocations, onRefreshChequeLocations]);
+
   const formatAdjustment = (cents: number) =>
     `${cents < 0 ? "(-)" : "(+)"} ${formatMoney(Math.abs(cents) / 100, currency)}`;
   const adjusted = (value: unknown, cents: number) => value == null || value === "" || !Number.isFinite(Number(value))
@@ -627,6 +649,8 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
       </>}
       {(tab === "depositos" || tab === "cheques") && <>
         <FindingList result={result} currency={currency} filter={tab} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} onReview={onReviewFinding} />
+        {tab === "cheques" && locationsLoading && <p className="notice" role="status">Actualizando ubicaciones de los cheques…</p>}
+        {tab === "cheques" && locationsError && <div className="notice error" role="alert">{locationsError} <button type="button" className="secondary-button" disabled={locationsLoading} onClick={() => void refreshLocations()}>Reintentar</button></div>}
         {tab === "cheques" && <UnmatchedMovementList result={result} currency={currency} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} chequesOnly displayed={checks.flatMap(entry => entry.rows)} />}
         {tab === "cheques" && <p className="difference-note">{result.integracion_cheques
           ? "El listado integra los cheques pendientes del mes y del corte anterior. Cada partida incluye su origen. Los cobros bancarios sin cruce aparecen arriba como cheques sin contraparte."
@@ -831,7 +855,7 @@ export default function ReconciliationDashboard({
   result, job, companyName, countryCode, saved = false, onBackToHistory, aiHelp,
   onBackLabel = "Volver al historial",
   onSave, onDiscard, onDownloadExcel, onDownloadPdf, onPrint, onRecalculate, onOpenSource, saving = false,
-  onOpenPreviousReconciliation, canEdit = false, onResolveClosingBalance, onReplaceClosingFile, onConfirmObservation, onReadSourceRow, onReviewFinding, onChequeLocation,
+  onOpenPreviousReconciliation, canEdit = false, onResolveClosingBalance, onReplaceClosingFile, onConfirmObservation, onReadSourceRow, onReviewFinding, onChequeLocation, onRefreshChequeLocations,
 }: Props) {
   const [tab, setTab] = useState<"resumen" | "proceso">("resumen");
   const [detailTab, setDetailTab] = useState<DetailTab | null>(null);
@@ -986,6 +1010,7 @@ export default function ReconciliationDashboard({
           result={result} currency={currency} countryCode={countryCode}
           context={`${companyName} · ${heading} · ${period}`}
           initialTab={detailTab} onClose={() => setDetailTab(null)} onPrint={onPrint} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow}
+          onRefreshChequeLocations={canEdit ? onRefreshChequeLocations : undefined}
           onChequeLocation={canEdit ? onChequeLocation : undefined}
           onReviewFinding={canEdit ? onReviewFinding : undefined}
           onOpenPrevious={onOpenPreviousReconciliation && ((id) =>

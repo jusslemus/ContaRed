@@ -719,6 +719,20 @@ export default function DirectReconciliationModule(props: Props) {
     closureReplaceInput.current?.click();
   }
 
+  async function refreshChequeLocations() {
+    if (!activeJobId || !activeJobAccountId || !apiBaseUrl) throw new Error("No se encontró la conciliación para actualizar las ubicaciones.");
+    const scope = detailScope;
+    const sequence = detailSequence.current;
+    const params = new URLSearchParams({ empresa_id: props.companyId, pais_codigo: props.countryCode, cuenta_id: activeJobAccountId });
+    const response = await fetch(`${apiBaseUrl}/api/v1/conciliaciones-directas/trabajos/${activeJobId}/?${params}`, { headers: authHeaders, cache: "no-store" });
+    const job = await jsonResponse(response, "No se pudieron actualizar las ubicaciones de los cheques.");
+    if (currentDetailScope.current !== scope || detailSequence.current !== sequence) return;
+    const result = job.resultado as Record<string, any> | undefined;
+    if (!Array.isArray(result?.control_cheques_fisicos)) throw new Error("El control de ubicaciones todavía no está disponible. Volvé a intentarlo en unos instantes.");
+    detailCache.current.clear();
+    setActiveResult(result);
+  }
+
   async function updateChequeLocation(chequeId: string, location: string) {
     if (!activeJobId || !activeJobAccountId || !apiBaseUrl || savingRef.current) throw new Error("Esperá a que termine la operación actual.");
     const scope = detailScope;
@@ -904,6 +918,7 @@ export default function DirectReconciliationModule(props: Props) {
         onConfirmObservation={confirmObservation}
         onReviewFinding={reviewFinding}
         onChequeLocation={updateChequeLocation}
+        onRefreshChequeLocations={refreshChequeLocations}
         onReplaceClosingFile={openClosingFileReplacement}
         onOpenPreviousReconciliation={(jobId, accountId) => void openPreviousReconciliation(jobId, accountId)}
         onOpenSource={(filename) => void downloadSource(filename).catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo abrir el documento de origen."))}
@@ -1050,6 +1065,7 @@ export default function DirectReconciliationModule(props: Props) {
       onConfirmObservation={confirmObservation}
       onReviewFinding={reviewFinding}
       onChequeLocation={updateChequeLocation}
+      onRefreshChequeLocations={refreshChequeLocations}
       onReplaceClosingFile={openClosingFileReplacement}
       onOpenPreviousReconciliation={(jobId, accountId) => void openPreviousReconciliation(jobId, accountId)}
       onOpenSource={(filename) => void downloadSource(filename).catch((error: unknown) => setApiError(error instanceof Error ? error.message : "No se pudo abrir el documento de origen."))}
