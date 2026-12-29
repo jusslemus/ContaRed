@@ -112,3 +112,8 @@ def label(result, movement, evidence):
 def description(movement):
     parts = [str(movement.get(key) or "").strip() for key in ("beneficiario", "descripcion")]
     return " · ".join(dict.fromkeys(part for part in parts if part)) or "-"
+
+
+def missing_locations(result, country):
+    allowed = options(country)
+    return [item for item in controls(result) if item["ubicacion"].get("estado") not in allowed]

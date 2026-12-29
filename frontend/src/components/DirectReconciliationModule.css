@@ -423,3 +423,14 @@
   .cheque-unpaid { background: transparent; color: #111; }
   .cheque-location { break-inside: avoid; }
 }
+
+.cheque-print-warning { display: none; }
+.cheque-report-warning { margin: 12px 0; }
+@media print {
+  .cheque-unpaid, .cheque-report-warning { display: none !important; }
+  .cheque-report-incomplete > :not(.cheque-print-warning):not(.difference-modal),
+  .cheque-report-incomplete .difference-modal > :not(.cheque-print-warning) { display: none !important; }
+  .reconciliation-dashboard.cheque-report-incomplete > .cheque-print-warning,
+  .cheque-report-incomplete .difference-modal > .cheque-print-warning { display: block !important; color: #111; padding: 16px; }
+  .reconciliation-dashboard.cheque-report-incomplete:has(.difference-modal[open]) > .cheque-print-warning { display: none !important; }
+}

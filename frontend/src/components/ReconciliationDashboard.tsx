@@ -1,4 +1,4 @@
-import { findChequeControl } from "./chequeCustody";
+import { findChequeControl, missingChequeLocations } from "./chequeCustody";
 import { unmatchedMovements, unmatchedChequeMovements } from "./unmatchedMovements";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
@@ -484,13 +484,14 @@ function FindingList({ result, currency, filter, onOpenSource, onReadSourceRow, 
   return entries.length ? <section className="reconciliation-findings"><h4>Revisión de partidas ({entries.length})</h4><p>Estos casos muestran por qué hay diferencias. Los cruces propuestos necesitan comprobación.</p>{entries.map((finding: RowData) => <FindingCard key={finding.id} finding={finding} currency={currency} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} onReview={onReview} />)}</section> : null;
 }
 
-function ReconciliationDetail({ result, currency, countryCode, context, initialTab, onClose, onPrint, onOpenSource, onOpenPrevious, onReadSourceRow, onReviewFinding, onChequeLocation, onRefreshChequeLocations }: {
+function ReconciliationDetail({ result, currency, countryCode, context, initialTab, onClose, onPrint, onOpenSource, onOpenPrevious, onReadSourceRow, onReviewFinding, onChequeLocation, onRefreshChequeLocations, reportWarning, locationsRequired = 0 }: {
   result: RowData; currency: string; countryCode: Props["countryCode"]; context: string;
   initialTab: DetailTab;
   onClose: () => void; onPrint?: Props["onPrint"]; onOpenSource?: Props["onOpenSource"];
   onOpenPrevious?: (jobId: string) => void; onReadSourceRow?: Props["onReadSourceRow"];
   onReviewFinding?: Props["onReviewFinding"]; onChequeLocation?: Props["onChequeLocation"];
   onRefreshChequeLocations?: Props["onRefreshChequeLocations"];
+  reportWarning?: string; locationsRequired?: number;
 }) {
   const [tab, setTab] = useState(initialTab);
   const [showProposed, setShowProposed] = useState(false);
@@ -565,6 +566,8 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
   const listedCheckCents = reportTotalCents(pendingChecks);
 
   return <dialog ref={dialog} className="difference-modal" aria-labelledby="difference-modal-title" onCancel={(event) => { event.preventDefault(); onClose(); }}>
+    {locationsRequired > 0 && <p className="cheque-print-warning">No se puede imprimir el reporte: falta seleccionar la ubicación física de {locationsRequired} cheque(s) en el apartado Cheques.</p>}
+    {reportWarning && <div className="notice error cheque-report-warning" role="alert">{reportWarning}</div>}
     <header>
       <div><p className="eyebrow">{context}</p><h2 id="difference-modal-title">Detalle de conciliación</h2></div>
       <div className="detail-header-actions">
@@ -589,7 +592,7 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
     </nav>
     <section className="difference-section">
       <div className="detail-section-title"><h3>{detailTabs[tab]}</h3>
-        {onPrint && tab !== "movimientos" && <button type="button" className="secondary-button" onClick={onPrint}>Imprimir {detailTabs[tab].toLowerCase()}</button>}
+        {onPrint && tab !== "movimientos" && <button type="button" className="secondary-button" onClick={() => { if (locationsRequired) setTab("cheques"); onPrint?.(); }}>Imprimir {detailTabs[tab].toLowerCase()}</button>}
       </div>
       {tab === "resumen" && <>
         {summary.cuadro_conciliacion?.comparacion_propuesta && <label className="finding-preview-toggle"><input type="checkbox" checked={showProposed} onChange={event => setShowProposed(event.target.checked)} /> Ver comparación incluyendo partidas por revisar</label>}
@@ -859,6 +862,23 @@ export default function ReconciliationDashboard({
 }: Props) {
   const [tab, setTab] = useState<"resumen" | "proceso">("resumen");
   const [detailTab, setDetailTab] = useState<DetailTab | null>(null);
+  const [reportAttempted, setReportAttempted] = useState(false);
+  const pendingCheckRows = classifyDetail(result, countryCode).checks.filter(entry => entry.kind === "Cheque en circulación").map(entry => entry.rows[0]).filter(Boolean);
+  const missingLocationCount = missingChequeLocations(result, pendingCheckRows, countryCode).length;
+  const reportWarning = reportAttempted && missingLocationCount > 0
+    ? `Falta seleccionar la ubicación física de ${missingLocationCount} cheque(s). ${canEdit ? "Elegí una opción para cada cheque y volvé a imprimir o descargar el reporte." : "Pedile a un usuario con permisos de edición que registre las ubicaciones antes de imprimir o descargar el reporte."}`
+    : "";
+  function requestReport(action?: () => void) {
+    if (saving) return;
+    if (missingLocationCount > 0) {
+      setReportAttempted(true);
+      setDetailTab("cheques");
+      return;
+    }
+    setReportAttempted(false);
+    action?.();
+  }
+
   const resumen = result.resumen ?? {};
   const proceso = result.proceso_conciliacion ?? {};
   const contexto = result.contexto_resultado ?? {};
@@ -905,7 +925,8 @@ export default function ReconciliationDashboard({
   const missingResult = !resumen || typeof resumen !== "object" || (!resumen.saldo_final_banco && !resumen.saldo_final_contabilidad && !proceso.coincidencias_confirmadas);
 
   return (
-    <div className="reconciliation-dashboard">
+    <div className={`reconciliation-dashboard${missingLocationCount ? " cheque-report-incomplete" : ""}`}>
+      {missingLocationCount > 0 && <p className="cheque-print-warning">No se puede imprimir el reporte: falta seleccionar la ubicación física de {missingLocationCount} cheque(s) en el apartado Cheques.</p>}
       <div className="dashboard-heading">
         <div>
           <p className="eyebrow">{companyName}</p>
@@ -1009,7 +1030,8 @@ export default function ReconciliationDashboard({
         <ReconciliationDetail
           result={result} currency={currency} countryCode={countryCode}
           context={`${companyName} · ${heading} · ${period}`}
-          initialTab={detailTab} onClose={() => setDetailTab(null)} onPrint={onPrint} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow}
+          initialTab={detailTab} onClose={() => setDetailTab(null)} onPrint={onPrint ? () => requestReport(onPrint) : undefined}
+          reportWarning={reportWarning} locationsRequired={missingLocationCount} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow}
           onRefreshChequeLocations={canEdit ? onRefreshChequeLocations : undefined}
           onChequeLocation={canEdit ? onChequeLocation : undefined}
           onReviewFinding={canEdit ? onReviewFinding : undefined}
@@ -1020,9 +1042,9 @@ export default function ReconciliationDashboard({
 
       <div className="dashboard-actions" aria-label="Acciones de conciliación">
         {!saved && onSave && <button type="button" className="primary-button" disabled={saving} onClick={onSave}>{saving ? "Guardando…" : "Guardar conciliación"}</button>}
-        {onDownloadExcel && <button type="button" className="secondary-button" onClick={onDownloadExcel}>Descargar Excel</button>}
-        {onDownloadPdf && <button type="button" className="secondary-button" onClick={onDownloadPdf}>Descargar resumen PDF</button>}
-        {onPrint && <button type="button" className="quiet-button" onClick={onPrint}>Imprimir</button>}
+        {onDownloadExcel && <button type="button" className="secondary-button" disabled={saving} onClick={() => requestReport(onDownloadExcel)}>Descargar Excel</button>}
+        {onDownloadPdf && <button type="button" className="secondary-button" disabled={saving} onClick={() => requestReport(onDownloadPdf)}>Descargar resumen PDF</button>}
+        {onPrint && <button type="button" className="quiet-button" disabled={saving} onClick={() => requestReport(onPrint)}>Imprimir</button>}
         {onRecalculate && <button type="button" className="quiet-button" onClick={onRecalculate}>Recalcular</button>}
         {!saved && onDiscard && <button type="button" className="danger-button" onClick={onDiscard}>Descartar análisis</button>}
       </div>

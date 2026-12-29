@@ -12,3 +12,9 @@ export function findChequeControl(result: Data | undefined, movement: Data, evid
     item.evidencia?.archivo === source.archivo && item.evidencia?.hoja === source.hoja
     && String(item.evidencia?.fila) === String(source.fila));
 }
+
+
+export function missingChequeLocations(result: Data, rows: Data[], countryCode: "GT" | "SV") {
+  const allowed = countryCode === "SV" ? ["en_oficina", "en_recepcion", "entregado"] : ["en_oficina", "entregado"];
+  return rows.filter(row => !allowed.includes(findChequeControl(result, row.movement, row.evidence)?.ubicacion?.estado));
+}

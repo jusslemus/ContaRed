@@ -113,7 +113,8 @@ class ChequeCustodyTests(SimpleTestCase):
         self.assertTrue(output.getvalue().startswith(b"%PDF"))
         cheque = next(row for row in tables if row[0] == "2530")
         self.assertTrue(any("Justin · Pago de horas extras" in str(cell) for cell in cheque))
-        self.assertIn("No cobrado · En oficina", cheque)
+        self.assertIn("En oficina", cheque)
+        self.assertFalse(any("No cobrado" in str(cell) or "Sin registrar" in str(cell) for cell in cheque))
 
 
 class ChequeCustodyEndpointTests(SimpleTestCase):
@@ -144,3 +145,60 @@ class ChequeCustodyEndpointTests(SimpleTestCase):
                 scope["role"] = "lector"
                 self.assertEqual(submit(account, "entregado").status_code, 403)
                 self.assertEqual(json.loads(metadata.read_text(encoding="utf-8"))["resultado"], stored)
+
+
+class ChequeReportLocationTests(SimpleTestCase):
+    def setUp(self):
+        self.result = sample()
+        self.scope = {"user_id": str(uuid4()), "company_id": "empresa", "country_code": "GT", "role": "auxiliar"}
+        self.job = {"cuenta_id": "cuenta", "resultado": self.result}
+
+    def report(self, report_format):
+        request = APIRequestFactory().get("/", {"formato": report_format, "cuenta_id": "cuenta"})
+        force_authenticate(request, user=SupabaseUser(self.scope["user_id"]))
+        module = "contared_api.direct_reconciliation"
+        with patch(f"{module}._access", return_value=self.scope), patch(f"{module}._load_persisted_job", return_value=(Path("."), self.job)), patch.object(DirectReconciliationReportView, "_xlsx", return_value=BytesIO(b"excel")) as excel, patch.object(DirectReconciliationReportView, "_pdf_summary") as pdf:
+            response = DirectReconciliationReportView.as_view()(request, job_id=uuid4())
+            return response, excel.call_count + pdf.call_count
+
+    def select(self, state, country="GT"):
+        key = custody.controls(self.result)[0]["id"]
+        custody.update(self.result, key, state, country, self.scope, "2026-12-29T10:00:00Z")
+
+    def test_missing_location_blocks_pdf_and_excel_without_modifying_results(self):
+        before = copy.deepcopy(self.result)
+        for report_format in ("pdf", "xlsx"):
+            response, calls = self.report(report_format)
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.data["codigo"], "ubicaciones_cheques_pendientes")
+            self.assertEqual(str(response.data["cheques_pendientes"][0]["numero"]), "2530")
+            self.assertEqual(calls, 0)
+            self.assertEqual(self.result, before)
+
+    def test_office_and_delivered_allow_reports_and_keep_financial_values(self):
+        summary = copy.deepcopy(self.result["resumen"])
+        for state in ("en_oficina", "entregado"):
+            self.select(state)
+            for report_format in ("pdf", "xlsx"):
+                response, calls = self.report(report_format)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(calls, 1)
+                self.assertEqual(self.result["resumen"], summary)
+
+    def test_reception_only_allows_reports_in_sv(self):
+        self.select("en_recepcion", "SV")
+        self.assertEqual(self.report("pdf")[0].status_code, 400)
+        self.scope["country_code"] = "SV"
+        self.assertEqual(self.report("pdf")[0].status_code, 200)
+
+    def test_every_outstanding_cheque_needs_a_location(self):
+        second = copy.deepcopy(self.result["integracion_cheques"][0])
+        second["filas"][0]["evidencia"]["fila"] = 4
+        self.result["integracion_cheques"].append(second)
+        self.select("en_oficina")
+        self.assertEqual(len(custody.missing_locations(self.result, "GT")), 1)
+        self.assertEqual(self.report("pdf")[0].status_code, 400)
+
+    def test_no_outstanding_cheques_does_not_block_reports(self):
+        self.result["integracion_cheques"] = []
+        self.assertEqual(self.report("pdf")[0].status_code, 200)

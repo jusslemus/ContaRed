@@ -3251,6 +3251,15 @@ class DirectReconciliationReportView(APIView):
             _difference_explanation(result)
             _historical_difference_evidence(result, scope, job.get("cuenta_seleccionada") or {"id": job.get("cuenta_id"), "moneda_codigo": job.get("moneda_codigo")}, current_job_id=job_id)
         report_format = request.query_params.get("formato", "xlsx")
+        if report_format not in ("xlsx", "pdf"):
+            raise ValidationError({"formato": "Formato debe ser xlsx o pdf."})
+        missing = cheque_custody.missing_locations(result, scope["country_code"])
+        if missing:
+            raise ValidationError({
+                "detail": f"Falta seleccionar la ubicación física de {len(missing)} cheque(s). Elegí la ubicación en Cheques antes de imprimir o descargar el reporte.",
+                "codigo": "ubicaciones_cheques_pendientes",
+                "cheques_pendientes": [{"numero": item.get("numero"), "editable": item["editable"]} for item in missing],
+            })
         if report_format == "xlsx":
             output = self._xlsx(scope, job, result)
             response = HttpResponse(output.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -3517,7 +3526,7 @@ class DirectReconciliationReportView(APIView):
             story.append(proposal_table)
         pending_cheques = cheque_custody.controls(result)
         if pending_cheques:
-            rows = [["Cheque / referencia", "Importe", "Descripción / beneficiario", "Estado / ubicación", "Origen"]]
+            rows = [["Cheque / referencia", "Importe", "Descripción / beneficiario", "Estado físico", "Origen"]]
             for item in pending_cheques:
                 movement, source = item["movimiento"], item["evidencia"]
                 description = cheque_custody.description(movement)
@@ -3525,7 +3534,7 @@ class DirectReconciliationReportView(APIView):
                 origin = "; ".join(f"{entry.get('archivo') or '-'} / {entry.get('hoja') or '-'} / fila {entry.get('fila') or '-'}" for entry in [source, *item["evidencias_adicionales"]])
                 rows.append([Paragraph(escape(str(item.get("numero") or "Sin número")), small),
                     money(abs(Decimal(str(item.get("importe") or 0)))), Paragraph(escape(str(description)), small),
-                    Paragraph(escape(f"No cobrado · {state}"), small), Paragraph(escape(origin), small)])
+                    Paragraph(escape(state), small), Paragraph(escape(origin), small)])
             rows.append([Paragraph("Total cheques pendientes", small), money(sum((abs(Decimal(str(item.get("importe") or 0))) for item in pending_cheques), Decimal("0.00"))), "", "", ""])
             cheque_table = Table(rows, colWidths=[1.1*inch, .85*inch, 2.05*inch, 1.2*inch, 2.1*inch], repeatRows=1)
             cheque_table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), red), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
