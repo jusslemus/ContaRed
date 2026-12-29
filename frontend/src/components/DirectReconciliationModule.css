@@ -433,4 +433,25 @@
   .reconciliation-dashboard.cheque-report-incomplete > .cheque-print-warning,
   .cheque-report-incomplete .difference-modal > .cheque-print-warning { display: block !important; color: #111; padding: 16px; }
   .reconciliation-dashboard.cheque-report-incomplete:has(.difference-modal[open]) > .cheque-print-warning { display: none !important; }
+  .difference-modal:has(.cheque-report-print) > header,
+  .difference-modal:has(.cheque-report-print) > nav,
+  .difference-modal:has(.cheque-report-print) .detail-section-title,
+  .difference-modal:has(.cheque-report-print) .reconciliation-findings,
+  .difference-modal:has(.cheque-report-print) .unmatched-section,
+  .difference-modal:has(.cheque-report-print) .cheque-location,
+  .difference-modal:has(.cheque-report-print) .cheque-ui-chrome,
+  .difference-modal:has(.cheque-report-print) .detail-case-title { display: none !important; }
+  .difference-modal:has(.cheque-report-print) .detail-case { border: 0; padding: 0; background: transparent; }
+}
+
+.bank-only-comment { margin: 16px 0; padding: 14px; border: 1px solid #e3e7ec; border-radius: 10px; background: #fbfcfd; }
+.bank-only-comment h4 { margin: 0 0 10px; }
+.bank-only-comment.compact { margin: 0; padding: 0; border: 0; background: transparent; }
+.bank-only-comment-input { width: 100%; min-height: 72px; padding: 8px 10px; border: 1px solid #d6dce5; border-radius: 8px; font: inherit; resize: vertical; }
+.bank-only-comment.compact .bank-only-comment-input { min-height: 64px; }
+.bank-only-comment-text { margin: 0; white-space: pre-wrap; }
+.bank-only-comment-print { display: none; white-space: pre-wrap; }
+@media print {
+  .bank-only-comment-input, .bank-only-comment-text, .bank-only-comment .error-copy { display: none !important; }
+  .bank-only-comment-print { display: block !important; margin: 0; }
 }

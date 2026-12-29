@@ -22,6 +22,7 @@ type Props = {
   onConfirmObservation?: (index: number, code: string) => Promise<void>;
   onRefreshChequeLocations?: () => Promise<void>;
   onChequeLocation?: (chequeId: string, location: string) => Promise<void>;
+  onSaveBankOnlyComment?: (comment: string) => Promise<void>;
   onReviewFinding?: (review: { hallazgo_id: string; huella: string; resolucion: string; banco_id?: string; motivo: string }) => Promise<void>;
   onReplaceClosingFile?: (filename?: string) => void;
   onOpenPreviousReconciliation?: (jobId: string, accountId: string) => void;
@@ -136,7 +137,47 @@ type Side = "Banco" | "Contabilidad" | "Corte histórico";
 type DetailRow = { side: Side; movement: RowData; evidence?: RowData; followUp?: RowData };
 type DetailCase = { kind: string; status: string; rows: DetailRow[]; note?: string; amount?: number };
 
+const CHEQUE_INTEGRATION_NOTE = "El listado integra los cheques pendientes del mes y del corte anterior. Cada partida incluye su origen. Los cobros bancarios sin cruce aparecen arriba como cheques sin contraparte.";
+const CHEQUE_PENDING_NOTE = "Los cheques pendientes incluyen el corte histórico reconocido y los candidatos de este período. Los cobros bancarios sin cruce aparecen arriba como cheques sin contraparte.";
 const detailTabs = { resumen: "Resumen", movimientos: "Movimientos", depositos: "Depósitos", cheques: "Cheques" };
+
+function bankOnlyDeposits(result: RowData) {
+  return (result.hallazgos_conciliacion ?? []).filter((finding: RowData) => finding.tipo === "deposito_solo_banco");
+}
+function bankOnlyComment(result: RowData) {
+  return String(result.comentario_depositos_solo_banco ?? "").trim();
+}
+
+function BankOnlyDepositComment({ result, canEdit, compact = false, saving, onSave }: {
+  result: RowData; canEdit?: boolean; compact?: boolean; saving?: boolean;
+  onSave?: Props["onSaveBankOnlyComment"];
+}) {
+  const pending = bankOnlyDeposits(result).filter((finding: RowData) => finding.estado === "por_revisar");
+  const stored = bankOnlyComment(result);
+  const [text, setText] = useState(stored);
+  const [error, setError] = useState("");
+  useEffect(() => { setText(stored); }, [stored]);
+  if (!pending.length && !stored) return null;
+  async function save() {
+    if (!onSave || saving || text.trim() === stored) return;
+    setError("");
+    try { await onSave(text); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "No se pudo guardar el comentario."); }
+  }
+  const editor = canEdit && onSave
+    ? <textarea className="bank-only-comment-input" maxLength={1000} value={text} disabled={saving}
+        aria-label="Comentario de depósitos solo banco por revisar"
+        onChange={(event) => setText(event.target.value)}
+        onBlur={() => void save()}
+        placeholder="Escribí el comentario para el informe." />
+    : <p className="bank-only-comment-text">{stored || "Sin comentario"}</p>;
+  return <div className={`bank-only-comment${compact ? " compact" : ""}`}>
+    {!compact && <h4>Depósitos solo banco por revisar{pending.length ? ` (${pending.length})` : ""}</h4>}
+    {editor}
+    <p className="bank-only-comment-print">{text.trim() || stored || "Sin comentario"}</p>
+    {error && <p className="error-copy" role="alert">{error}</p>}
+  </div>;
+}
 type DetailTab = keyof typeof detailTabs;
 type ProcessSide = "banco" | "contabilidad";
 type ProcessStatusLabel = "Conciliado" | "Por confirmar" | "Sin coincidencia" | "Cheque cobrado";
@@ -375,7 +416,7 @@ function DetailCaseList({ entries, currency, onOpenSource, result, countryCode, 
         const row = entry.rows[0];
         const source = row?.evidence ?? {};
         const control = row ? findChequeControl(result, row.movement, source) : undefined;
-        return control ? <ChequeLocation control={control} countryCode={countryCode} onChange={control.editable ? onChequeLocation : undefined} /> : <p className="empty-copy">No cobrado · Ubicación sin registrar</p>;
+        return <div className="cheque-ui-chrome">{control ? <ChequeLocation control={control} countryCode={countryCode} onChange={control.editable ? onChequeLocation : undefined} /> : <p className="empty-copy">No cobrado · Ubicación sin registrar</p>}</div>;
       })()}
       {entry.note && <p className="empty-copy">{entry.note}</p>}
       <div className="difference-table-scroll"><table className="difference-table">
@@ -484,14 +525,15 @@ function FindingList({ result, currency, filter, onOpenSource, onReadSourceRow, 
   return entries.length ? <section className="reconciliation-findings"><h4>Revisión de partidas ({entries.length})</h4><p>Estos casos muestran por qué hay diferencias. Los cruces propuestos necesitan comprobación.</p>{entries.map((finding: RowData) => <FindingCard key={finding.id} finding={finding} currency={currency} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} onReview={onReview} />)}</section> : null;
 }
 
-function ReconciliationDetail({ result, currency, countryCode, context, initialTab, onClose, onPrint, onOpenSource, onOpenPrevious, onReadSourceRow, onReviewFinding, onChequeLocation, onRefreshChequeLocations, reportWarning, locationsRequired = 0 }: {
+function ReconciliationDetail({ result, currency, countryCode, context, initialTab, onClose, onPrint, onOpenSource, onOpenPrevious, onReadSourceRow, onReviewFinding, onChequeLocation, onSaveBankOnlyComment, onRefreshChequeLocations, reportWarning, locationsRequired = 0, canEdit = false, saving = false }: {
   result: RowData; currency: string; countryCode: Props["countryCode"]; context: string;
   initialTab: DetailTab;
   onClose: () => void; onPrint?: Props["onPrint"]; onOpenSource?: Props["onOpenSource"];
   onOpenPrevious?: (jobId: string) => void; onReadSourceRow?: Props["onReadSourceRow"];
   onReviewFinding?: Props["onReviewFinding"]; onChequeLocation?: Props["onChequeLocation"];
+  onSaveBankOnlyComment?: Props["onSaveBankOnlyComment"];
   onRefreshChequeLocations?: Props["onRefreshChequeLocations"];
-  reportWarning?: string; locationsRequired?: number;
+  reportWarning?: string; locationsRequired?: number; canEdit?: boolean; saving?: boolean;
 }) {
   const [tab, setTab] = useState(initialTab);
   const [showProposed, setShowProposed] = useState(false);
@@ -597,11 +639,12 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
       {tab === "resumen" && <>
         {summary.cuadro_conciliacion?.comparacion_propuesta && <label className="finding-preview-toggle"><input type="checkbox" checked={showProposed} onChange={event => setShowProposed(event.target.checked)} /> Ver comparación incluyendo partidas por revisar</label>}
         <div className="difference-table-scroll"><table className="difference-table">
-          <thead><tr><th>Concepto</th><th className="money">Contabilidad</th><th className="money">Banco</th></tr></thead>
+          <thead><tr><th>Concepto</th><th className="money">Contabilidad</th><th className="money">Banco</th><th>Observación</th></tr></thead>
           <tbody>
-            <tr><th scope="row">Saldos finales</th><td className="money">{formatMoney(summary.saldo_final_contabilidad, currency)}</td><td className="money">{formatMoney(summary.saldo_final_banco, currency)}</td></tr>
-            <tr><th scope="row">{adjustments[0].label}</th><td className="money">{formatAdjustment(adjustments[0].contabilidad)}</td><td className="money">{formatAdjustment(adjustments[0].banco)}</td></tr>
-            <tr><th scope="row">Subtotal</th><td className="money">{formatMoney(adjusted(summary.saldo_final_contabilidad, adjustments[0].contabilidad), currency)}</td><td className="money">{formatMoney(adjusted(summary.saldo_final_banco, adjustments[0].banco), currency)}</td></tr>
+            <tr><th scope="row">Saldos finales</th><td className="money">{formatMoney(summary.saldo_final_contabilidad, currency)}</td><td className="money">{formatMoney(summary.saldo_final_banco, currency)}</td><td></td></tr>
+            <tr><th scope="row">{adjustments[0].label}</th><td className="money">{formatAdjustment(adjustments[0].contabilidad)}</td><td className="money">{formatAdjustment(adjustments[0].banco)}</td>
+              <td><BankOnlyDepositComment result={result} canEdit={canEdit} compact saving={saving} onSave={onSaveBankOnlyComment} /></td></tr>
+            <tr><th scope="row">Subtotal</th><td className="money">{formatMoney(adjusted(summary.saldo_final_contabilidad, adjustments[0].contabilidad), currency)}</td><td className="money">{formatMoney(adjusted(summary.saldo_final_banco, adjustments[0].banco), currency)}</td><td></td></tr>
             {adjustments.slice(1).map((item) => {
               const isCheckRow = item === adjustments[1] && pendingChecks.length > 0;
               const showListedTotal = isCheckRow && listedCheckCents !== item.contabilidad;
@@ -614,12 +657,13 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
                   <div>Aplicado {formatAdjustment(item.contabilidad)}</div>
                 </> : formatAdjustment(item.contabilidad)}</td>
                 <td className="money">{formatAdjustment(item.banco)}</td>
+                <td></td>
               </tr>;
             })}
-            <tr><th scope="row">{displayedComparison?.incluye_partidas_por_revisar ? "Saldos comparados" : "Saldos ajustados"}</th><td className="money">{formatMoney(adjusted(summary.saldo_final_contabilidad, amounts.contabilidad), currency)}</td><td className="money">{formatMoney(adjusted(summary.saldo_final_banco, amounts.banco), currency)}</td></tr>
-            <tr><th scope="row" colSpan={2}>Total de partidas</th><td className="money">{formatMoney(explainedCents / 100, currency)}</td></tr>
-            <tr><th scope="row" colSpan={2}>{displayedComparison?.incluye_partidas_por_revisar ? "Diferencia con partidas por revisar" : "Diferencia pendiente"}</th><td className="money">{formatMoney(unexplainedCents / 100, currency)}</td></tr>
-            <tr><th scope="row" colSpan={2}>Diferencia original entre Banco y Contabilidad</th><td className="money"><strong>{formatMoney(summary.diferencia_original, currency)}</strong></td></tr>
+            <tr><th scope="row">{displayedComparison?.incluye_partidas_por_revisar ? "Saldos comparados" : "Saldos ajustados"}</th><td className="money">{formatMoney(adjusted(summary.saldo_final_contabilidad, amounts.contabilidad), currency)}</td><td className="money">{formatMoney(adjusted(summary.saldo_final_banco, amounts.banco), currency)}</td><td></td></tr>
+            <tr><th scope="row" colSpan={2}>Total de partidas</th><td className="money">{formatMoney(explainedCents / 100, currency)}</td><td></td></tr>
+            <tr><th scope="row" colSpan={2}>{displayedComparison?.incluye_partidas_por_revisar ? "Diferencia con partidas por revisar" : "Diferencia pendiente"}</th><td className="money">{formatMoney(unexplainedCents / 100, currency)}</td><td></td></tr>
+            <tr><th scope="row" colSpan={2}>Diferencia original entre Banco y Contabilidad</th><td className="money"><strong>{formatMoney(summary.diferencia_original, currency)}</strong></td><td></td></tr>
           </tbody>
         </table></div>
         {summary.cuadro_conciliacion?.cantidad_hallazgos_pendientes > 0 && <p className="difference-note">Hay {summary.cuadro_conciliacion.cantidad_hallazgos_pendientes} partidas por revisar. Los importes provisionales permiten comparar los saldos; no confirman cobros ni correcciones. <button type="button" className="detail-button" onClick={() => setTab("movimientos")}>Revisar partidas</button></p>}
@@ -651,19 +695,20 @@ function ReconciliationDetail({ result, currency, countryCode, context, initialT
       }) : null}
       </>}
       {(tab === "depositos" || tab === "cheques") && <>
+        {tab === "depositos" && <BankOnlyDepositComment result={result} canEdit={canEdit} saving={saving} onSave={onSaveBankOnlyComment} />}
         <FindingList result={result} currency={currency} filter={tab} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} onReview={onReviewFinding} />
         {tab === "cheques" && locationsLoading && <p className="notice" role="status">Actualizando ubicaciones de los cheques…</p>}
         {tab === "cheques" && locationsError && <div className="notice error" role="alert">{locationsError} <button type="button" className="secondary-button" disabled={locationsLoading} onClick={() => void refreshLocations()}>Reintentar</button></div>}
         {tab === "cheques" && <UnmatchedMovementList result={result} currency={currency} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow} chequesOnly displayed={checks.flatMap(entry => entry.rows)} />}
-        {tab === "cheques" && <p className="difference-note">{result.integracion_cheques
-          ? "El listado integra los cheques pendientes del mes y del corte anterior. Cada partida incluye su origen. Los cobros bancarios sin cruce aparecen arriba como cheques sin contraparte."
-          : "Los cheques pendientes incluyen el corte histórico reconocido y los candidatos de este período. Los cobros bancarios sin cruce aparecen arriba como cheques sin contraparte."}</p>}
+        <div className={tab === "cheques" ? "cheque-report-print" : undefined}>
+        {tab === "cheques" && <p className="difference-note">{result.integracion_cheques ? CHEQUE_INTEGRATION_NOTE : CHEQUE_PENDING_NOTE}</p>}
         {(tab === "depositos" && result.hallazgos_conciliacion?.length ? [] : reportGroups).map((kind) => {
           const entries = selectedCases.filter((entry) => entry.kind === kind);
           return <section key={kind} className="detail-report-group"><h4>{kind} ({entries.length}){entries.length > 0 && ` · Total listado ${formatReportTotal(reportTotalCents(entries))}`}</h4>
             {entries.length ? <DetailCaseList entries={entries} currency={currency} onOpenSource={onOpenSource} result={result} countryCode={countryCode} onChequeLocation={onChequeLocation} /> : <p className="empty-copy">Sin casos identificados.</p>}
           </section>;
         })}
+        </div>
       </>}
     </section>
   </dialog>;
@@ -858,7 +903,7 @@ export default function ReconciliationDashboard({
   result, job, companyName, countryCode, saved = false, onBackToHistory, aiHelp,
   onBackLabel = "Volver al historial",
   onSave, onDiscard, onDownloadExcel, onDownloadPdf, onPrint, onRecalculate, onOpenSource, saving = false,
-  onOpenPreviousReconciliation, canEdit = false, onResolveClosingBalance, onReplaceClosingFile, onConfirmObservation, onReadSourceRow, onReviewFinding, onChequeLocation, onRefreshChequeLocations,
+  onOpenPreviousReconciliation, canEdit = false, onResolveClosingBalance, onReplaceClosingFile, onConfirmObservation, onReadSourceRow, onReviewFinding, onChequeLocation, onSaveBankOnlyComment, onRefreshChequeLocations,
 }: Props) {
   const [tab, setTab] = useState<"resumen" | "proceso">("resumen");
   const [detailTab, setDetailTab] = useState<DetailTab | null>(null);
@@ -979,6 +1024,7 @@ export default function ReconciliationDashboard({
               </div>
 
               {observationPanel}
+              <BankOnlyDepositComment result={result} canEdit={canEdit} saving={saving} onSave={onSaveBankOnlyComment} />
               <div className="responsible-line">
                 <span><strong>Estado:</strong> {job?.estado === "finalizado_con_pendientes" ? "Guardada con pendientes" : job?.estado === "finalizado" ? "Guardada" : job?.estado === "aprobado" ? "Aprobada" : "Sin guardar"}</span>
                 <span><strong>Responsable:</strong> {job?.responsable_nombre || (saved ? "No disponible" : "No disponible")}</span>
@@ -1034,7 +1080,9 @@ export default function ReconciliationDashboard({
           reportWarning={reportWarning} locationsRequired={missingLocationCount} onOpenSource={onOpenSource} onReadSourceRow={onReadSourceRow}
           onRefreshChequeLocations={canEdit ? onRefreshChequeLocations : undefined}
           onChequeLocation={canEdit ? onChequeLocation : undefined}
+          onSaveBankOnlyComment={canEdit ? onSaveBankOnlyComment : undefined}
           onReviewFinding={canEdit ? onReviewFinding : undefined}
+          canEdit={canEdit} saving={saving}
           onOpenPrevious={onOpenPreviousReconciliation && ((id) =>
             onOpenPreviousReconciliation(id, String(job?.cuenta_id ?? selectedAccount.id ?? "")))}
         />
